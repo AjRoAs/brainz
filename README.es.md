@@ -1,0 +1,93 @@
+# brainz
+
+[English](README.md) | **Español**
+
+Hardware, núcleos, memoria, GPU, NPU y tareas en una sola vista, escrito en
+[Blood](https://blood-lang.org). Linux y Windows 10/11.
+
+Web y demostración: <https://ajroas.github.io/brainz/>. Binarios para Linux y Windows x86-64 en
+[Releases](https://github.com/AjRoAs/brainz/releases/latest). El de Linux necesita glibc 2.34 o posterior;
+el de Windows necesita Visual C++ Redistributable.
+
+```bash
+brainz                  # vista en vivo, se queda abierta (q sale)
+brainz -l 5             # en vivo, con 5 s de pausa entre lecturas (por defecto, 1)
+brainz --once           # una lectura en texto y termina, estilo nvidia-smi
+brainz -d gpu -s gpu    # tareas en GPU, por memoria de GPU
+brainz -n python -u ana # por nombre y usuario
+brainz -p 42 -p 43      # por PID
+brainz -t 0 -s mem      # todas las tareas, por RAM
+```
+
+Pestañas, con `1` a `5`, Tab o las flechas izquierda y derecha:
+
+| Pestaña | Contenido |
+|---|---|
+| Overview | RAM, núcleos, dispositivos y tareas |
+| Compute | unidades de cómputo, shaders, núcleos tensor, TFLOPS f32 y formatos (f32, f16, f64); con ↑ y ↓ se elige un dispositivo y se ven su driver, enlace PCIe, bus y ancho de banda de memoria, cachés... |
+| Memory | por dispositivo: dedicada o compartida, usada, total, libre y reloj; módulos de RAM con su velocidad |
+| Power | temperatura y vatios por dispositivo, medidores del procesador y sensores del sistema |
+| Tasks | solo las tareas |
+
+Teclas: `c`, `m` y `g` ordenan por CPU, RAM y memoria de GPU; las flechas arriba y abajo, RePág, AvPág, Inicio,
+Fin y la rueda del ratón recorren las tareas; `q` o Ctrl-C salen. Las barras pasan a amarillo
+desde el 60% y a rojo desde el 85%.
+
+Si la salida no es una terminal (`brainz | head`), imprime una lectura y termina; con `-l`, una
+tras otra.
+
+En la columna CPU de las tareas, 100% es un núcleo completo.
+
+## De dónde salen los datos
+
+| Linux | Fuente |
+|---|---|
+| CPU, RAM y tareas | `/proc`, hwmon, RAPL (la potencia necesita root) |
+| GPU NVIDIA | `nvidia-smi`, que instala el driver |
+| GPU AMD | sysfs de `amdgpu`; no necesita ROCm |
+| GPU Intel | sysfs y `fdinfo` de `i915`/`xe` |
+| NPU Intel | sysfs de `intel_vpu` (kernel 6.11+; memoria desde 6.15) |
+| NPU AMD | `amdxdna`; uso solo si el driver lo publica en `fdinfo` |
+
+| Windows | Fuente |
+|---|---|
+| CPU, RAM y tareas | `ntdll` y `kernel32`; el usuario de cada tarea, `wtsapi32` |
+| Placa y módulos de RAM | tabla SMBIOS del firmware |
+| GPU y NPU | Direct3D (`gdi32`) y los contadores del Administrador de tareas (`pdh`) |
+| Driver y enlace PCIe | administrador de dispositivos (`cfgmgr32`) |
+| Vatios y temperatura del sistema | contadores "Energy Meter" y "Thermal Zone", si el equipo los tiene |
+| Cómputo | OpenCL, una sola vez y en un proceso aparte |
+| GPU NVIDIA | además `nvidia-smi`, para temperatura y potencia, y `nvml` para el bus de memoria |
+
+En Windows la vista aparece enseguida y se completa en unos segundos: Windows tarda más de uno en
+abrir sus contadores, y OpenCL carga los drivers de todas las GPU.
+
+Cómo leer los datos:
+
+- La memoria compartida es un límite, no una reserva: lo libre nunca pasa de la RAM libre.
+- Los vatios de la CPU son los del procesador entero, con su GPU y su NPU.
+- `TZ01` y similares son zonas térmicas de la placa, no la temperatura de la CPU, que Windows no
+  da sin un driver propio.
+- Los TFLOPS f32 son el máximo teórico: shaders × 2 × el reloj nominal que da OpenCL. Los núcleos
+  tensor y shaders de NVIDIA se deducen de su generación, porque OpenCL no los da. Los tensor operan sobre
+  todo en f16 y enteros, así que no suman a los f32.
+- El ancho de banda PCIe es el máximo del enlace en cada sentido, no el tráfico. En reposo, las
+  NVIDIA bajan de generación: es la línea "PCIe right now". Las GPU y NPU integradas anuncian un
+  enlace, pero van dentro del chip.
+- Las NPU no publican unidades ni formatos.
+- En Linux no hay datos de cómputo, y los módulos de RAM solo se ven como root.
+
+`-` significa que el driver no publica el dato. Sin root, en Linux solo ves los dispositivos que usan tus procesos,
+y el uso de las GPU Intel solo cuenta esos.
+
+La memoria por proceso es la residente total (VRAM más memoria compartida). En NVIDIA sobre Linux
+solo se listan procesos de cómputo (CUDA), no los gráficos.
+
+## Compilar
+
+Necesita Blood 0.0.28 y Clang 16+. En Windows, también Visual Studio Build Tools con el SDK.
+
+```bash
+blood build -o brainz   # brainz.exe en Windows
+blood test
+```

@@ -7,6 +7,8 @@
 <meta name="description" content="Monitor de terminal para Linux y Windows: CPU, GPU, NPU, memoria, vatios y tareas en una sola vista. Un ejecutable, sin instalación.">
 <meta property="og:title" content="brainz">
 <meta property="og:description" content="CPU, GPU y NPU en la misma terminal. Linux y Windows.">
+<link rel="alternate" hreflang="es" href="https://ajroas.github.io/brainz/?lang=es">
+<link rel="alternate" hreflang="en" href="https://ajroas.github.io/brainz/?lang=en">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect width='16' height='16' rx='3' fill='%2317181c'/><path d='M3 13V9h2v4zm4 0V6h2v7zm4 0V3h2v10z' fill='%23ffcf33'/></svg>">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -61,18 +63,26 @@ code{font-family:"JetBrains Mono",Consolas,monospace;font-size:.92em;overflow-wr
 .src thead th{border:0}
 .dark{background:var(--ink);color:#fff}.dark :focus-visible{outline-color:var(--sun)}
 @media(max-width:760px){.top{grid-template-columns:1fr}.term{padding:10px;font-size:13px}.src{font-size:14px}.src th,.src td{padding-right:10px}}
+:root[lang=es] [lang=en],:root[lang=en] [lang=es]{display:none}
+#lang{font:inherit;font-weight:600;min-height:44px;padding:0 14px;border:2px solid var(--ink);border-radius:6px;background:none;color:inherit;cursor:pointer}
+#lang:hover{background:var(--ink);color:#fff}
 </style>
+<script>
+// Before the first paint: the address, then the last choice, then the browser's language.
+{let l=new URLSearchParams(location.search).get('lang');try{l=l||localStorage.lang}catch{}
+document.documentElement.lang=(l||navigator.language).startsWith('es')?'es':'en'}
+</script>
 </head>
 <body>
 <header class="band sun">
-  <nav aria-label="Principal"><b>brainz</b><a href="#datos">Qué muestra</a><a href="#instalar">Instalar</a><a href="#fuentes">Fuentes</a><a href="https://github.com/AjRoAs/brainz">GitHub</a></nav>
+  <nav aria-label="Principal"><b>brainz</b><a href="#datos"><span lang="es">Qué muestra</span><span lang="en">What it shows</span></a><a href="#instalar"><span lang="es">Instalar</span><span lang="en">Install</span></a><a href="#fuentes"><span lang="es">Fuentes</span><span lang="en">Sources</span></a><a href="https://github.com/AjRoAs/brainz">GitHub</a><button id="lang"><span lang="es">English</span><span lang="en">Español</span></button></nav>
   <div class="top">
-    <h1>CPU, GPU y NPU en la misma terminal</h1>
+    <h1><span lang="es">CPU, GPU y NPU en la misma terminal</span><span lang="en">CPU, GPU and NPU in one terminal</span></h1>
     <div>
-      <p>Un ejecutable para Linux y Windows que reúne carga, memoria, vatios, temperaturas y tareas de todos los procesadores del equipo.</p>
+      <p><span lang="es">Un ejecutable para Linux y Windows que reúne carga, memoria, vatios, temperaturas y tareas de todos los procesadores del equipo.</span><span lang="en">One executable for Linux and Windows that brings together the load, memory, watts, temperatures and tasks of every processor in the machine.</span></p>
       <div class="get">
-        <a class="btn" href="https://github.com/AjRoAs/brainz/releases/latest/download/brainz-windows-x86_64.zip">Descargar para Windows</a>
-        <a class="btn" href="https://github.com/AjRoAs/brainz/releases/latest/download/brainz-linux-x86_64.tar.gz">Descargar para Linux</a>
+        <a class="btn" href="https://github.com/AjRoAs/brainz/releases/latest/download/brainz-windows-x86_64.zip"><span lang="es">Descargar para Windows</span><span lang="en">Download for Windows</span></a>
+        <a class="btn" href="https://github.com/AjRoAs/brainz/releases/latest/download/brainz-linux-x86_64.tar.gz"><span lang="es">Descargar para Linux</span><span lang="en">Download for Linux</span></a>
       </div>
     </div>
   </div>
@@ -80,66 +90,83 @@ code{font-family:"JetBrains Mono",Consolas,monospace;font-size:.92em;overflow-wr
     <div class="tabs" role="tablist" aria-label="Pestañas de brainz" id="tabs"></div>
     <div id="view" role="tabpanel" aria-label="Contenido de la pestaña"></div>
   </div>
-  <p class="note">Demostración con datos de ejemplo. Cambia de pestaña y, en Compute, elige un dispositivo.</p>
+  <p class="note"><span lang="es">Demostración con datos de ejemplo. Cambia de pestaña y, en Compute, elige un dispositivo.</span><span lang="en">Demo with sample data. Switch tabs and, in Compute, choose a device.</span></p>
 </header>
 
 <main>
 <section class="band" id="datos">
-  <h2>Todo lo que sabe cada procesador</h2>
+  <h2><span lang="es">Todo lo que sabe cada procesador</span><span lang="en">Everything each processor can tell you</span></h2>
   <dl class="facts">
-    <div><dt>Memoria de verdad</dt><dd>Dedicada o compartida por dispositivo, con lo usado y lo libre. Los módulos de RAM salen con su tipo y velocidad.</dd></div>
-    <div><dt>Capacidad de cómputo</dt><dd>Unidades, shaders, núcleos tensor, TFLOPS f32 teóricos y formatos f16 y f64.</dd></div>
-    <div><dt>Enlace PCIe</dt><dd>Generación, líneas y ancho de banda, además del driver, el bus de memoria y las cachés.</dd></div>
-    <div><dt>Vatios y grados</dt><dd>Por dispositivo cuando el driver los publica. Si no los publica, verás un guion, no una estimación.</dd></div>
-    <div><dt>Quién usa la GPU</dt><dd>Cada tarea con su CPU, su RAM, el dispositivo que ocupa y la memoria que tiene en él.</dd></div>
-    <div><dt>Útil en scripts</dt><dd>Con <code>--once</code> o en una tubería imprime texto plano y termina.</dd></div>
+    <div><dt><span lang="es">Memoria de verdad</span><span lang="en">Real memory figures</span></dt><dd><span lang="es">Dedicada o compartida por dispositivo, con lo usado y lo libre. Los módulos de RAM salen con su tipo y velocidad.</span><span lang="en">Dedicated or shared for each device, with what is used and free. RAM modules show their type and speed.</span></dd></div>
+    <div><dt><span lang="es">Capacidad de cómputo</span><span lang="en">Compute capacity</span></dt><dd><span lang="es">Unidades, shaders, núcleos tensor, TFLOPS f32 teóricos y formatos f16 y f64.</span><span lang="en">Units, shaders, tensor cores, theoretical f32 TFLOPS, and f16 and f64 support.</span></dd></div>
+    <div><dt><span lang="es">Enlace PCIe</span><span lang="en">PCIe link</span></dt><dd><span lang="es">Generación, líneas y ancho de banda, además del driver, el bus de memoria y las cachés.</span><span lang="en">Generation, lanes and bandwidth, plus the driver, memory bus and caches.</span></dd></div>
+    <div><dt><span lang="es">Vatios y grados</span><span lang="en">Watts and degrees</span></dt><dd><span lang="es">Por dispositivo cuando el driver los publica. Si no los publica, verás un guion, no una estimación.</span><span lang="en">For each device whose driver publishes them. If it does not, you see a dash, not an estimate.</span></dd></div>
+    <div><dt><span lang="es">Quién usa la GPU</span><span lang="en">Who is using the GPU</span></dt><dd><span lang="es">Cada tarea con su CPU, su RAM, el dispositivo que ocupa y la memoria que tiene en él.</span><span lang="en">Each task with its CPU, its RAM, the device it runs on and the memory it holds there.</span></dd></div>
+    <div><dt><span lang="es">Útil en scripts</span><span lang="en">Handy in scripts</span></dt><dd><span lang="es">Con <code>--once</code> o en una tubería imprime texto plano y termina.</span><span lang="en">With <code>--once</code> or in a pipe it prints plain text and exits.</span></dd></div>
   </dl>
 </section>
 
 <section class="band sun" id="instalar">
-  <h2>Descomprime y ejecuta</h2>
+  <h2><span lang="es">Descomprime y ejecuta</span><span lang="en">Unpack and run</span></h2>
   <div class="cols">
-    <div><h3>Windows 10 y 11, x86-64</h3>
+    <div><h3><span lang="es">Windows 10 y 11, x86-64</span><span lang="en">Windows 10 and 11, x86-64</span></h3>
 <pre>Expand-Archive brainz-windows-x86_64.zip .
 .\brainz.exe</pre>
-      <p>El ejecutable no está firmado, así que SmartScreen puede avisar la primera vez. Si falta <code>VCRUNTIME140.dll</code>, instala <a href="https://aka.ms/vs/17/release/vc_redist.x64.exe">Visual C++ Redistributable</a>.</p></div>
+      <p><span lang="es">El ejecutable no está firmado, así que SmartScreen puede avisar la primera vez. Si falta <code>VCRUNTIME140.dll</code>, instala <a href="https://aka.ms/vs/17/release/vc_redist.x64.exe">Visual C++ Redistributable</a>.</span><span lang="en">The executable is not signed, so SmartScreen may warn you the first time. If <code>VCRUNTIME140.dll</code> is missing, install the <a href="https://aka.ms/vs/17/release/vc_redist.x64.exe">Visual C++ Redistributable</a>.</span></p></div>
     <div><h3>Linux, x86-64</h3>
 <pre>tar -xzf brainz-linux-x86_64.tar.gz
 ./brainz</pre>
-      <p>Compilado en Ubuntu 24.04. Como root verás también la potencia de la CPU, los módulos de RAM y las GPU de otros usuarios.</p></div>
-    <div><h3>Opciones habituales</h3>
-<pre>brainz -l 5             # pausa de 5 s
+      <p><span lang="es">Necesita glibc 2.34 o posterior. Como root verás también la potencia de la CPU, los módulos de RAM y las GPU de otros usuarios.</span><span lang="en">Needs glibc 2.34 or later. As root you also see CPU power, RAM modules and other users’ GPU tasks.</span></p></div>
+    <div><h3><span lang="es">Opciones habituales</span><span lang="en">Common options</span></h3>
+<pre><span lang="es">brainz -l 5             # pausa de 5 s
 brainz --once           # una lectura en texto
 brainz -d gpu -s gpu    # tareas en GPU
-brainz -n python -u ana # por nombre y usuario</pre></div>
-    <div><h3>Teclas</h3>
-      <p><code>1</code> a <code>5</code> o Tab cambian de pestaña. <code>c</code>, <code>m</code> y <code>g</code> ordenan por CPU, RAM y memoria de GPU. Las flechas recorren tareas o dispositivos. <code>q</code> sale.</p>
-      <p style="margin-top:12px">Comprueba la descarga con <a href="https://github.com/AjRoAs/brainz/releases/latest/download/SHA256SUMS">SHA256SUMS</a>.</p></div>
+brainz -n python -u ana # por nombre y usuario</span><span lang="en">brainz -l 5             # pause for 5 s
+brainz --once           # one reading as text
+brainz -d gpu -s gpu    # tasks on GPUs
+brainz -n python -u ana # by name and user</span></pre></div>
+    <div><h3><span lang="es">Teclas</span><span lang="en">Keys</span></h3>
+      <p><span lang="es"><code>1</code> a <code>5</code> o Tab cambian de pestaña. <code>c</code>, <code>m</code> y <code>g</code> ordenan por CPU, RAM y memoria de GPU. Las flechas recorren tareas o dispositivos. <code>q</code> sale.</span><span lang="en"><code>1</code> to <code>5</code> or Tab switch tabs. <code>c</code>, <code>m</code> and <code>g</code> sort by CPU, RAM and GPU memory. The arrows move through tasks or devices. <code>q</code> quits.</span></p>
+      <p style="margin-top:12px"><span lang="es">Comprueba la descarga con <a href="https://github.com/AjRoAs/brainz/releases/latest/download/SHA256SUMS">SHA256SUMS</a>.</span><span lang="en">Check your download against <a href="https://github.com/AjRoAs/brainz/releases/latest/download/SHA256SUMS">SHA256SUMS</a>.</span></p></div>
   </div>
 </section>
 
 <section class="band" id="fuentes">
-  <h2>De dónde sale cada dato</h2>
+  <h2><span lang="es">De dónde sale cada dato</span><span lang="en">Where each figure comes from</span></h2>
   <table class="src">
-    <thead><tr><th>Dato</th><th>Linux</th><th>Windows</th></tr></thead>
+    <thead><tr><th><span lang="es">Dato</span><span lang="en">Figure</span></th><th>Linux</th><th>Windows</th></tr></thead>
     <tbody>
-    <tr><th>CPU, RAM y tareas</th><td><code>/proc</code>, hwmon y RAPL</td><td><code>ntdll</code>, <code>kernel32</code> y contadores del sistema</td></tr>
-    <tr><th>GPU NVIDIA</th><td><code>nvidia-smi</code></td><td><code>nvidia-smi</code> y Direct3D</td></tr>
-    <tr><th>GPU AMD e Intel</th><td>sysfs y <code>fdinfo</code></td><td>Direct3D y contadores de GPU</td></tr>
-    <tr><th>NPU</th><td><code>intel_vpu</code> y <code>amdxdna</code></td><td>Direct3D y contadores de GPU</td></tr>
-    <tr><th>Cómputo</th><td>No disponible</td><td>OpenCL</td></tr>
+    <tr><th><span lang="es">CPU, RAM y tareas</span><span lang="en">CPU, RAM and tasks</span></th><td><span lang="es"><code>/proc</code>, hwmon y RAPL</span><span lang="en"><code>/proc</code>, hwmon and RAPL</span></td><td><span lang="es"><code>ntdll</code>, <code>kernel32</code> y contadores del sistema</span><span lang="en"><code>ntdll</code>, <code>kernel32</code> and system counters</span></td></tr>
+    <tr><th><span lang="es">GPU NVIDIA</span><span lang="en">NVIDIA GPU</span></th><td><code>nvidia-smi</code></td><td><span lang="es"><code>nvidia-smi</code> y Direct3D</span><span lang="en"><code>nvidia-smi</code> and Direct3D</span></td></tr>
+    <tr><th><span lang="es">GPU AMD e Intel</span><span lang="en">AMD and Intel GPU</span></th><td><span lang="es">sysfs y <code>fdinfo</code></span><span lang="en">sysfs and <code>fdinfo</code></span></td><td><span lang="es">Direct3D y contadores de GPU</span><span lang="en">Direct3D and GPU counters</span></td></tr>
+    <tr><th>NPU</th><td><span lang="es"><code>intel_vpu</code> y <code>amdxdna</code></span><span lang="en"><code>intel_vpu</code> and <code>amdxdna</code></span></td><td><span lang="es">Direct3D y contadores de GPU</span><span lang="en">Direct3D and GPU counters</span></td></tr>
+    <tr><th><span lang="es">Cómputo</span><span lang="en">Compute</span></th><td><span lang="es">No disponible</span><span lang="en">Not available</span></td><td>OpenCL</td></tr>
     </tbody>
   </table>
 </section>
 </main>
 
 <footer class="band dark">
-  <p>brainz está escrito en <a href="https://blood-lang.org">Blood</a>. <a href="https://github.com/AjRoAs/brainz">Código</a>, <a href="https://github.com/AjRoAs/brainz/releases">versiones</a> y <a href="https://github.com/AjRoAs/brainz/issues">problemas</a> en GitHub.</p>
+  <p><span lang="es">brainz está escrito en <a href="https://blood-lang.org">Blood</a>. <a href="https://github.com/AjRoAs/brainz">Código</a>, <a href="https://github.com/AjRoAs/brainz/releases">versiones</a> y <a href="https://github.com/AjRoAs/brainz/issues">problemas</a> en GitHub.</span><span lang="en">brainz is written in <a href="https://blood-lang.org">Blood</a>. <a href="https://github.com/AjRoAs/brainz">Code</a>, <a href="https://github.com/AjRoAs/brainz/releases">releases</a> and <a href="https://github.com/AjRoAs/brainz/issues">issues</a> on GitHub.</span></p>
 </footer>
 
 <script>
 {
 const $=id=>document.getElementById(id);
+const speak=()=>{
+  const es=document.documentElement.lang==='es';
+  document.title=es?'brainz, monitor de CPU, GPU y NPU':'brainz, a CPU, GPU and NPU monitor';
+  document.querySelector('nav').ariaLabel=es?'Principal':'Main';
+  $('tabs').ariaLabel=es?'Pestañas de brainz':'brainz tabs';
+  $('view').ariaLabel=es?'Contenido de la pestaña':'Tab contents';
+};
+$('lang').onclick=()=>{
+  const l=document.documentElement.lang=document.documentElement.lang==='es'?'en':'es';
+  try{localStorage.lang=l}catch{}
+  history.replaceState(null,'','?lang='+l+location.hash);
+  speak();
+};
+speak();
 const heat=n=>n>=85?'var(--hot)':n>=60?'var(--warn)':'var(--ok)';
 const bar=n=>`<div class="bar"><i style="width:${n}%;background:${heat(n)}"></i></div>`;
 const meter=(l,n,t='')=>`<div class="m"><span>${l}</span>${bar(n)}<span style="color:${heat(n)}">${n}%</span><span>${t}</span></div>`;

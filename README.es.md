@@ -91,3 +91,7 @@ Necesita Blood 0.0.28 y Clang 16+. En Windows, también Visual Studio Build Tool
 blood build -o brainz   # brainz.exe en Windows
 blood test
 ```
+
+## Licencia
+
+[MIT](LICENSE)

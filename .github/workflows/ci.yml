@@ -20,7 +20,7 @@ jobs:
           mkdir blood && tar -xzf "$archive" -C blood
           echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
       - run: blood check && blood test && blood build -o brainz && ./brainz --once
-      - run: ldd brainz && tar -czf brainz-linux-x86_64.tar.gz brainz README.md README.es.md
+      - run: ldd brainz && tar -czf brainz-linux-x86_64.tar.gz brainz README.md README.es.md LICENSE
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: linux
@@ -44,7 +44,7 @@ jobs:
       - run: blood build -o brainz.exe
       - run: ./brainz.exe --once
       - run: ./brainz.exe -n svchost -s mem -t 3
-      - run: Compress-Archive brainz.exe, README.md, README.es.md brainz-windows-x86_64.zip
+      - run: Compress-Archive brainz.exe, README.md, README.es.md, LICENSE brainz-windows-x86_64.zip
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows

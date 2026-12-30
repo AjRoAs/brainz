@@ -1,3 +1,5 @@
+<img src="docs/logo.svg" width="96" alt="">
+
 # brainz
 
 [English](README.md) | **Español**
@@ -5,9 +7,18 @@
 Hardware, núcleos, memoria, GPU, NPU y tareas en una sola vista, escrito en
 [Blood](https://blood-lang.org). Linux y Windows 10/11.
 
-Web y demostración: <https://ajroas.github.io/brainz/>. Binarios para Linux y Windows x86-64 en
-[Releases](https://github.com/AjRoAs/brainz/releases/latest). El de Linux necesita glibc 2.34 o posterior;
-el de Windows necesita Visual C++ Redistributable.
+Web y demostración: <https://ajroas.github.io/brainz/>. Instaladores y binarios
+sueltos para x86-64 en [Releases](https://github.com/AjRoAs/brainz/releases/latest):
+
+| Sistema | Descarga | Instalación |
+|---|---|---|
+| Windows 10/11 | [`brainz-windows-x86_64-setup.exe`](https://github.com/AjRoAs/brainz/releases/latest/download/brainz-windows-x86_64-setup.exe) | ejecútalo; no pide permisos de administrador |
+| Debian 12+, Ubuntu 24.04+ | [`brainz-linux-x86_64.deb`](https://github.com/AjRoAs/brainz/releases/latest/download/brainz-linux-x86_64.deb) | `sudo apt install ./brainz-linux-x86_64.deb` |
+| Fedora | [`brainz-linux-x86_64.rpm`](https://github.com/AjRoAs/brainz/releases/latest/download/brainz-linux-x86_64.rpm) | `sudo dnf install ./brainz-linux-x86_64.rpm` |
+| Windows, portátil | [`brainz-windows-x86_64.zip`](https://github.com/AjRoAs/brainz/releases/latest/download/brainz-windows-x86_64.zip) | descomprime; necesita Visual C++ Redistributable |
+| Linux, portátil | [`brainz-linux-x86_64.tar.gz`](https://github.com/AjRoAs/brainz/releases/latest/download/brainz-linux-x86_64.tar.gz) | descomprime; necesita glibc 2.36 o posterior |
+
+El instalador de Windows no está firmado, así que SmartScreen puede avisar.
 
 ```bash
 brainz                  # vista en vivo, se queda abierta (q sale)

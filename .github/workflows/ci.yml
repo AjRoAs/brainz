@@ -21,10 +21,22 @@ jobs:
           echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
       - run: blood check && blood test && blood build -o brainz && ./brainz --once
       - run: ldd brainz && tar -czf brainz-linux-x86_64.tar.gz brainz README.md README.es.md LICENSE
+      - run: sh packaging/linux.sh
+      - name: Install, run and remove the packages
+        run: |
+          sudo apt-get install -y ./brainz-linux-x86_64.deb
+          (cd / && brainz --once)
+          sudo apt-get remove -y brainz
+          test ! -e /usr/bin/brainz
+          docker run --rm -v "$PWD:/packages:ro" fedora:43 sh -ec '
+            dnf install -y /packages/brainz-linux-x86_64.rpm
+            brainz --once
+            dnf remove -y brainz
+            test ! -e /usr/bin/brainz'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: linux
-          path: brainz-linux-x86_64.tar.gz
+          path: brainz-linux-x86_64.*
           if-no-files-found: error
   windows:
     runs-on: windows-2025
@@ -45,10 +57,35 @@ jobs:
       - run: ./brainz.exe --once
       - run: ./brainz.exe -n svchost -s mem -t 3
       - run: Compress-Archive brainz.exe, README.md, README.es.md, LICENSE brainz-windows-x86_64.zip
+      - name: Build the installer
+        run: |
+          $version = [regex]::Match((Get-Content package.blood -Raw), 'version: "(.+?)"').Groups[1].Value
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $runtime = & $vswhere -latest -products * -find 'VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT\vcruntime140.dll' | Select-Object -Last 1
+          if (-not $runtime) { throw 'vcruntime140.dll not found' }
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DVersion=$version" "/DRuntime=$runtime" packaging\brainz.iss
+      - name: Install twice, run and uninstall
+        run: |
+          function Get-UserPath { (Get-Item HKCU:\Environment).GetValue('Path', '', 'DoNotExpandEnvironmentNames') }
+          function Invoke-Setup($file) {
+            $p = Start-Process $file '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -Wait -PassThru
+            if ($p.ExitCode) { throw "$file exited with $($p.ExitCode)" }
+          }
+          $app = "$env:LOCALAPPDATA\Programs\brainz"
+          $before = Get-UserPath
+          Invoke-Setup .\brainz-windows-x86_64-setup.exe
+          Invoke-Setup .\brainz-windows-x86_64-setup.exe
+          if (@((Get-UserPath) -split ';' -eq $app).Count -ne 1) { throw "Path after installing: $(Get-UserPath)" }
+          if (-not (Test-Path "$app\vcruntime140.dll")) { throw 'runtime missing' }
+          & "$app\brainz.exe" --once
+          if ($LASTEXITCODE) { throw "brainz exited with $LASTEXITCODE" }
+          Invoke-Setup "$app\unins000.exe"
+          if ((Get-UserPath) -ne $before) { throw "Path changed from '$before' to '$(Get-UserPath)'" }
+          if (Test-Path "$app\brainz.exe") { throw 'brainz.exe was left behind' }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows
-          path: brainz-windows-x86_64.zip
+          path: brainz-windows-x86_64*
           if-no-files-found: error
   release:
     if: startsWith(github.ref, 'refs/tags/v')

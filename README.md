@@ -13,10 +13,10 @@ binaries for x86-64 are in [Releases](https://github.com/AjRoAs/brainz/releases/
 | System | Download | Install |
 |---|---|---|
 | Windows 10/11 | [`brainz-windows-x86_64-setup.exe`](https://github.com/AjRoAs/brainz/releases/latest/download/brainz-windows-x86_64-setup.exe) | run it; no administrator rights needed |
-| Debian 12+, Ubuntu 24.04+ | [`brainz-linux-x86_64.deb`](https://github.com/AjRoAs/brainz/releases/latest/download/brainz-linux-x86_64.deb) | `sudo apt install ./brainz-linux-x86_64.deb` |
+| Debian 12+, Ubuntu 22.04+ | [`brainz-linux-x86_64.deb`](https://github.com/AjRoAs/brainz/releases/latest/download/brainz-linux-x86_64.deb) | `sudo apt install ./brainz-linux-x86_64.deb` |
 | Fedora | [`brainz-linux-x86_64.rpm`](https://github.com/AjRoAs/brainz/releases/latest/download/brainz-linux-x86_64.rpm) | `sudo dnf install ./brainz-linux-x86_64.rpm` |
 | Windows, portable | [`brainz-windows-x86_64.zip`](https://github.com/AjRoAs/brainz/releases/latest/download/brainz-windows-x86_64.zip) | unpack; needs the Visual C++ Redistributable |
-| Linux, portable | [`brainz-linux-x86_64.tar.gz`](https://github.com/AjRoAs/brainz/releases/latest/download/brainz-linux-x86_64.tar.gz) | unpack; needs glibc 2.36 or later |
+| Linux, portable | [`brainz-linux-x86_64.tar.gz`](https://github.com/AjRoAs/brainz/releases/latest/download/brainz-linux-x86_64.tar.gz) | unpack; needs glibc 2.34 or later |
 
 The Windows installer is not signed, so SmartScreen may warn you.
 
@@ -99,7 +99,7 @@ compute (CUDA) processes are listed, not graphics ones.
 Needs Blood 0.0.28 and Clang 16+. On Windows, also Visual Studio Build Tools with the SDK.
 
 ```bash
-blood build -o brainz   # brainz.exe on Windows
+blood build --opt z --lto full --strip-blame -o brainz   # brainz.exe on Windows; LTO needs lld on Linux
 blood test
 ```
 

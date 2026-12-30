@@ -5,6 +5,9 @@ permissions:
 env:
   BLOOD_VERSION: 0.0.28
   BLOOD_CPU: generic # the binaries must run on other processors than the runner's
+  BLOOD_NO_RELR: 1 # DT_RELR would raise the minimum glibc from 2.34 to 2.36
+  # The smallest binary. Without blame a crash report has addresses but no function and line.
+  SIZE_FLAGS: --opt z --lto full --strip-blame
 jobs:
   linux:
     runs-on: ubuntu-24.04
@@ -19,11 +22,14 @@ jobs:
           echo "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  $archive" | sha256sum -c
           mkdir blood && tar -xzf "$archive" -C blood
           echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
-      - run: blood check && blood test && blood build -o brainz && ./brainz --once
+      - run: blood check && blood test
+      - run: sudo apt-get install -y lld # LTO needs it
+      - run: blood build $SIZE_FLAGS -o brainz && ls -l brainz && ./brainz --once
       - run: ldd brainz && tar -czf brainz-linux-x86_64.tar.gz brainz README.md README.es.md LICENSE
       - run: sh packaging/linux.sh
       - name: Install, run and remove the packages
         run: |
+          docker run --rm -v "$PWD:/packages:ro" ubuntu:22.04 sh -ec 'dpkg -i /packages/brainz-linux-x86_64.deb && brainz --once'
           sudo apt-get install -y ./brainz-linux-x86_64.deb
           (cd / && brainz --once)
           sudo apt-get remove -y brainz
@@ -53,7 +59,7 @@ jobs:
           $exe.DirectoryName >> $env:GITHUB_PATH
       - run: blood check
       - run: blood test
-      - run: blood build -o brainz.exe
+      - run: blood build $env:SIZE_FLAGS.Split(' ') -o brainz.exe && (Get-Item brainz.exe).Length
       - run: ./brainz.exe --once
       - run: ./brainz.exe -n svchost -s mem -t 3
       - run: Compress-Archive brainz.exe, README.md, README.es.md, LICENSE brainz-windows-x86_64.zip

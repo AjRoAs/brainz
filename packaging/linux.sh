@@ -10,13 +10,12 @@ install -Dm755 brainz "$root/usr/bin/brainz"
 install -Dm644 -t "$root/usr/share/doc/brainz" README.md README.es.md
 install -Dm644 LICENSE "$root/usr/share/doc/brainz/copyright"
 mkdir "$root/DEBIAN"
-# glibc 2.36 is the first Debian or Ubuntu release that loads DT_RELR binaries.
 cat > "$root/DEBIAN/control" <<EOF
 Package: brainz
 Version: $version
 Architecture: amd64
 Maintainer: AjRoAs <AjRoAs@users.noreply.github.com>
-Depends: libc6 (>= 2.36)
+Depends: libc6 (>= 2.34)
 Section: utils
 Priority: optional
 Homepage: https://ajroas.github.io/brainz/

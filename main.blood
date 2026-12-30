@@ -1,0 +1,138 @@
+/// Command line and table rendering.
+namespace brainz
+
+const HISTORY: u64 = 60
+const MAX_PROCS: u64 = 15
+
+@derive(cli.Command, Copy)
+@cli.Command(name: "brainz", about: "CPU, GPU and NPU usage in one table (Linux)", version: "0.1.0")
+priv struct Cli {
+    @cli.Command(short: "l", long: "loop", value_name: "SEC", help: "refresh every SEC seconds, with history; Ctrl-C quits")
+    priv every: Option<u64>,
+}
+
+fn show(value: Option<u64>, unit: str) -> str {
+    match value { .Some(v) => "$v$unit", .None => "-" }
+}
+
+fn gib(bytes: u64) -> str {
+    let tenths = bytes * 10 / 1073741824
+    "${tenths / 10}.${tenths % 10}"
+}
+
+fn cell(mut row: str, text: str, width: u64) {
+    let cut = ""
+    let n: u64 = 0
+    for c in clean(text).chars() {
+        if n == width { break }
+        std.text.push_scalar(mut cut, c)
+        n += 1
+    }
+    std.text.push_pad_end(mut row, cut, width + 1, std.text.Char(32))
+}
+
+fn bar(util: Option<u64>) -> str {
+    let full = std.num.min(util ?? 0, 100) / 10
+    "[${std.text.repeat("|", full)}${std.text.repeat(" ", 10 - full)}] ${show(util, "%")}"
+}
+
+pub fn spark(history: Vec<Option<u64>>) -> str {
+    let marks = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
+    let out = ""
+    for h in history {
+        out.push(match h { .Some(v) => marks[std.num.min(v, 99) * 8 / 100], .None => " " })
+    }
+    out
+}
+
+fn or_dash(text: str) -> str { if text.is_empty() { "-" } else { text.clone() } }
+
+/// `history` holds one entry per device id, or nothing for a single shot.
+pub fn render(snap: Snapshot, history: Map<str, Vec<Option<u64>>>) -> str {
+    let out = ""
+    let labels: Map<str, str> = Map.new()
+    let counts: Map<str, u64> = Map.new()
+    for h in [("DEV", 5u64), ("NAME", 38), ("UTIL", 17), ("MEM GiB", 13), ("TEMP", 5), ("POWER", 10), ("CLOCK", 8)] {
+        cell(mut out, h.0, h.1)
+    }
+    out.push("FAN\n")
+    for d in snap.devices {
+        let n = counts.lookup(d.kind) ?? 0
+        counts.insert(d.kind.clone(), n + 1)
+        let label = "${d.kind}$n"
+        labels.insert(d.id.clone(), label.clone())
+        cell(mut out, label, 5)
+        cell(mut out, d.name, 38)
+        cell(mut out, bar(d.util), 17)
+        cell(mut out, match (d.mem_used, d.mem_total) {
+            (.Some(u), .Some(t)) => "${gib(u)}/${gib(t)}",
+            (.Some(u), .None) => gib(u),
+            _ => "-",
+        }, 13)
+        cell(mut out, show(d.temp_c, "C"), 5)
+        cell(mut out, match d.cap_watts {
+            .Some(cap) => "${show(d.watts, "")}/${cap}W",
+            .None => show(d.watts, "W"),
+        }, 10)
+        cell(mut out, show(d.mhz, "MHz"), 8)
+        out.push("${or_dash(d.fan)}\n")
+        if history.lookup(d.id) is .Some(h) { out.push("      ${spark(h)}\n") }
+    }
+    if !snap.procs.is_empty() {
+        out.push("\n")
+        for h in [("PID", 8u64), ("DEV", 5), ("UTIL", 5), ("MEM MiB", 8)] { cell(mut out, h.0, h.1) }
+        out.push("PROCESS\n")
+    }
+    for i in 0..std.num.min(snap.procs.len(), MAX_PROCS) {
+        let p = snap.procs[i]
+        cell(mut out, p.pid, 8)
+        cell(mut out, labels.lookup(p.dev) ?? "?", 5)
+        cell(mut out, show(p.util, "%"), 5)
+        cell(mut out, "${p.mem / 1048576}", 8)
+        out.push("${clean(p.name)}\n")
+    }
+    if snap.procs.len() > MAX_PROCS { out.push("... ${snap.procs.len() - MAX_PROCS} more\n") }
+    for n in snap.notes { out.push("note: ${clean(n)}\n") }
+    out
+}
+
+fn run(every: Option<u64>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let s = Sampler.new()
+    let history: Map<str, Vec<Option<u64>>> = Map.new()
+    let _ = s.sample()
+    std.time.sleep(std.time.millis(500))
+    let .Some(secs) = every else {
+        std.sys.Stdio.write_out(render(s.sample(), history))?
+        return
+    }
+    while true {
+        let snap = s.sample()
+        for d in snap.devices {
+            let h = history.lookup(d.id) ?? []
+            h.push(d.util)
+            if h.len() > HISTORY { let _ = h.remove(0) ?? .None }
+            history.insert(d.id.clone(), h)
+        }
+        // Home, then clear each line's tail and what is left below: no flicker.
+        let frame = render(snap, history).replace("\n", "\x1b[K\n")
+        std.sys.Stdio.write_out("\x1b[H$frame\x1b[J")?
+        std.time.sleep(std.time.seconds(secs.to_i64()))
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    cli.run<Cli> { c =>
+        if c.every is .Some(n) {
+            if n == 0 || n > 86400 {
+                std.sys.Stdio.eprintln("brainz: --loop needs 1 to 86400 seconds")
+                return 2
+            }
+        }
+        try { run(c.every)?; 0 } catch {
+            std.sys.IoError { kind, .. } => {
+                // `brainz -l 1 | head` closing the pipe is a normal end.
+                if kind is .BrokenPipe { 0 } else { std.sys.Stdio.eprintln("brainz: cannot write output"); 1 }
+            },
+        }
+    }
+}

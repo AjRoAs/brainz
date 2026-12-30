@@ -1,0 +1,6 @@
+/// One view of CPU, GPU and NPU usage on Linux.
+Package {
+    name: "brainz"
+    version: "0.1.0"
+    entry: "brainz.main"
+}

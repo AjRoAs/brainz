@@ -111,10 +111,13 @@ pub fn parse_windows(text: str, mut snap: Snapshot) {
                 lift(mut use_pct, "${name_part(name, "pid")} $luid", a)
             },
             "procmem" => bump(mut use_mem, "${name_part(name, "pid")} $luid", a + b),
-            "task" => tasks.push(Task {
+            "task" => {
+                let account = c[5].split("\\") // DOMAIN\user
+                tasks.push(Task {
                 pid: number(c[1]) ?? 0, name: c[2].clone(), cpu: number(c[3]),
-                ram: number(c[4]) ?? 0, user: c[5].clone(),
-            }),
+                ram: number(c[4]) ?? 0, user: account[account.len() - 1].clone(),
+                })
+            },
             _ => {},
         }
     }

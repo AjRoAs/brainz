@@ -235,5 +235,6 @@ end
     let table = render(snap, Map.new(), Cli { dev: .Some("gpu") })
     assert table.contains("1 of 1 tasks")
     assert render(snap, Map.new(), Cli { dev: .Some("npu") }).contains("2 of 2 tasks")
+    assert render(snap, Map.new(), Cli { user: .Some("ana"), dev: .Some("npu") }).contains("1 of 1 tasks")
     assert render(snap, Map.new(), Cli { name: .Some("notepad") }).contains("1 of 1 tasks")
 }

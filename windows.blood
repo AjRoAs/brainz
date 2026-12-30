@@ -169,7 +169,8 @@ pub fn parse_windows(text: str, mut snap: Snapshot) {
 
 // shortcut: starts PowerShell for every reading, so -l refreshes take a few seconds each;
 // call PDH and DXGI directly if that is too slow.
-fn read_windows(mut snap: Snapshot) needs { std.sys.Process } {
+fn read_windows() -> Snapshot needs { std.sys.Process } {
+    let snap = Snapshot {}
     read_nvidia(mut snap)
     let cmd = std.sys.command("powershell.exe")
     cmd.args = ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_SCRIPT.clone()]
@@ -182,4 +183,5 @@ fn read_windows(mut snap: Snapshot) needs { std.sys.Process } {
         },
     }
     parse_windows(text, mut snap)
+    snap
 }

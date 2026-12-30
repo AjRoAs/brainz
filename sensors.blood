@@ -511,16 +511,16 @@ fn read_nvidia_tasks(mut snap: Snapshot) needs { std.sys.Process } {
     }
 }
 
-/// Reads everything once. Rates need two calls some time apart.
+/// Reads everything once. On Linux, rates need two calls some time apart.
 pub fn Sampler.sample(mut s: Sampler) -> Snapshot needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if std.os.target() is .Windows { read_windows() } else { s.sample_linux() }
+}
+
+fn Sampler.sample_linux(mut s: Sampler) -> Snapshot needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     s.prev = std.mem.replace(mut s.cur, Map.new())
     s.prev_ns = s.now_ns
     s.now_ns = std.sys.Clock.now()
     let snap = Snapshot {}
-    if std.os.target() is .Windows {
-        read_windows(mut snap)
-        return snap
-    }
     read_host(mut s, mut snap)
     read_nvidia(mut snap)
     let have_nvidia = snap.devices.len() > 1

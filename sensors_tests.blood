@@ -95,7 +95,7 @@ test "one table covers CPU, NVIDIA, AMD, Intel and both NPU drivers" {
         }
 
         let s = Sampler.new()
-        let first = s.sample()
+        let first = s.sample_linux()
         assert first.devices[0].util is .None
 
         std.sys.Clock.Test.advance(std.time.seconds(1))
@@ -106,7 +106,7 @@ test "one table covers CPU, NVIDIA, AMD, Intel and both NPU drivers" {
         for fd in ["5", "6"] {
             put("/proc/42/fdinfo/$fd", fdinfo("0000:04:00.0", "drm-cycles-rcs:\t500\ndrm-total-cycles-rcs:\t2000\ndrm-resident-vram0:\t2048 KiB\n"))?
         }
-        let snap = s.sample()
+        let snap = s.sample_linux()
 
         assert snap.devices.len() == 6
         let cpu = find(snap, "cpu")
@@ -161,7 +161,7 @@ test "one table covers CPU, NVIDIA, AMD, Intel and both NPU drivers" {
 test "an empty /proc and /sys is not a crash" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test } {
         let s = Sampler.new()
-        let snap = s.sample()
+        let snap = s.sample_linux()
         assert snap.devices.len() == 1
         assert snap.devices[0].util is .None
     }

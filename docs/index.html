@@ -1,0 +1,203 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>brainz, monitor de CPU, GPU y NPU</title>
+<meta name="description" content="Monitor de terminal para Linux y Windows: CPU, GPU, NPU, memoria, vatios y tareas en una sola vista. Un ejecutable, sin instalación.">
+<meta property="og:title" content="brainz">
+<meta property="og:description" content="CPU, GPU y NPU en la misma terminal. Linux y Windows.">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect width='16' height='16' rx='3' fill='%2317181c'/><path d='M3 13V9h2v4zm4 0V6h2v7zm4 0V3h2v10z' fill='%23ffcf33'/></svg>">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;600&family=JetBrains+Mono:wght@400;700&family=Sofia+Sans+Condensed:wght@800&display=swap">
+<style>
+:root{color-scheme:light;--sun:#ffcf33;--ink:#17181c;--red:#d92b1c;--term:#17181c;--line:#4a4d57;--dim:#a3a7b3;--ok:#6fd08c;--warn:#ffcf33;--hot:#ff6a55}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:#fff;color:var(--ink);font:16px/1.55 "Instrument Sans",system-ui,sans-serif;overflow-x:clip}
+h1,h2{font-family:"Sofia Sans Condensed","Arial Narrow",sans-serif;font-weight:800;line-height:1.05;margin:0;text-wrap:balance}
+h1{font-size:clamp(38px,5.2vw,60px);max-width:17ch}
+h2{font-size:clamp(30px,3.4vw,42px)}
+p{margin:0;max-width:66ch}
+a{color:inherit;text-underline-offset:3px}
+:focus-visible{outline:3px solid var(--red);outline-offset:2px}
+.band{padding:clamp(28px,4vw,60px) max(5vw,16px,calc(50vw - 620px))}
+.sun{background:var(--sun)}
+nav{display:flex;flex-wrap:wrap;gap:4px 22px;align-items:center;padding-bottom:clamp(20px,3vw,40px)}
+nav b{font:800 28px/1 "Sofia Sans Condensed","Arial Narrow",sans-serif;margin-right:auto}
+nav a{padding:10px 0}
+.top{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr);gap:20px 48px;align-items:end;margin-bottom:28px}
+.get{display:flex;flex-wrap:wrap;gap:10px;margin-top:16px}
+.btn{display:inline-flex;align-items:center;min-height:48px;padding:0 20px;border-radius:6px;background:var(--ink);color:#fff;font-weight:600;text-decoration:none}
+.btn:hover{background:var(--red)}
+.term{background:var(--term);color:#eceef2;border-radius:10px;font:14px/1.6 "JetBrains Mono",Consolas,monospace;padding:14px;box-shadow:0 18px 0 -8px #0002}
+.term button{font:inherit;color:inherit;background:none;border:0;cursor:pointer;text-align:left}
+.tabs{display:flex;overflow-x:auto;gap:4px;margin-bottom:10px}
+.tabs button{flex:none;min-height:44px;padding:0 12px;border-radius:5px;color:var(--dim)}
+.tabs [aria-selected=true]{background:#33363f;color:#fff;font-weight:700}
+#view{min-height:430px}
+.box{border:1px solid var(--line);border-radius:7px;padding:10px 12px;margin-bottom:10px;overflow-x:auto}
+.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));gap:2px 28px}
+.m{display:grid;grid-template-columns:3.5ch 1fr 5ch auto;gap:10px;align-items:center}
+.bar{height:11px;background:#33363f}.bar i{display:block;height:100%}
+.term table{border-collapse:collapse;width:100%;white-space:nowrap}
+.term th{color:var(--dim);font-weight:400}
+.term th,.term td{padding:1px 14px 1px 0;text-align:right}
+.term .l{text-align:left}
+.term td button{padding:4px 0;width:100%}
+.on{background:#33363f}
+.kv{display:flex;gap:14px}.kv span{flex:0 0 17ch;color:var(--dim)}
+.term caption,.box h3{font:inherit;font-weight:700;text-align:left;margin:0}
+.note{font-size:14px;margin-top:22px}
+.cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr));gap:36px 56px;margin-top:26px}
+.facts{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,250px),1fr));gap:26px 40px;margin:28px 0 0}
+.facts dt{font:800 25px/1.1 "Sofia Sans Condensed","Arial Narrow",sans-serif}
+.facts dd{margin:6px 0 0}
+pre{background:var(--ink);color:#fff;font:14px/1.7 "JetBrains Mono",Consolas,monospace;padding:16px;border-radius:7px;overflow-x:auto;margin:12px 0}
+h3{margin:0;font-size:18px}
+code{font-family:"JetBrains Mono",Consolas,monospace;font-size:.92em;overflow-wrap:anywhere}
+.src{border-collapse:collapse;width:100%;margin-top:24px}
+.src th,.src td{text-align:left;vertical-align:top;padding:11px 20px 11px 0;border-top:1px solid #17181c33}
+.src thead th{border:0}
+.dark{background:var(--ink);color:#fff}.dark :focus-visible{outline-color:var(--sun)}
+@media(max-width:760px){.top{grid-template-columns:1fr}.term{padding:10px;font-size:13px}.src{font-size:14px}.src th,.src td{padding-right:10px}}
+</style>
+</head>
+<body>
+<header class="band sun">
+  <nav aria-label="Principal"><b>brainz</b><a href="#datos">Qué muestra</a><a href="#instalar">Instalar</a><a href="#fuentes">Fuentes</a><a href="https://github.com/AjRoAs/brainz">GitHub</a></nav>
+  <div class="top">
+    <h1>CPU, GPU y NPU en la misma terminal</h1>
+    <div>
+      <p>Un ejecutable para Linux y Windows que reúne carga, memoria, vatios, temperaturas y tareas de todos los procesadores del equipo.</p>
+      <div class="get">
+        <a class="btn" href="https://github.com/AjRoAs/brainz/releases/latest/download/brainz-windows-x86_64.zip">Descargar para Windows</a>
+        <a class="btn" href="https://github.com/AjRoAs/brainz/releases/latest/download/brainz-linux-x86_64.tar.gz">Descargar para Linux</a>
+      </div>
+    </div>
+  </div>
+  <div class="term">
+    <div class="tabs" role="tablist" aria-label="Pestañas de brainz" id="tabs"></div>
+    <div id="view" role="tabpanel" aria-label="Contenido de la pestaña"></div>
+  </div>
+  <p class="note">Demostración con datos de ejemplo. Cambia de pestaña y, en Compute, elige un dispositivo.</p>
+</header>
+
+<main>
+<section class="band" id="datos">
+  <h2>Todo lo que sabe cada procesador</h2>
+  <dl class="facts">
+    <div><dt>Memoria de verdad</dt><dd>Dedicada o compartida por dispositivo, con lo usado y lo libre. Los módulos de RAM salen con su tipo y velocidad.</dd></div>
+    <div><dt>Capacidad de cómputo</dt><dd>Unidades, shaders, núcleos tensor, TFLOPS f32 teóricos y formatos f16 y f64.</dd></div>
+    <div><dt>Enlace PCIe</dt><dd>Generación, líneas y ancho de banda, además del driver, el bus de memoria y las cachés.</dd></div>
+    <div><dt>Vatios y grados</dt><dd>Por dispositivo cuando el driver los publica. Si no los publica, verás un guion, no una estimación.</dd></div>
+    <div><dt>Quién usa la GPU</dt><dd>Cada tarea con su CPU, su RAM, el dispositivo que ocupa y la memoria que tiene en él.</dd></div>
+    <div><dt>Útil en scripts</dt><dd>Con <code>--once</code> o en una tubería imprime texto plano y termina.</dd></div>
+  </dl>
+</section>
+
+<section class="band sun" id="instalar">
+  <h2>Descomprime y ejecuta</h2>
+  <div class="cols">
+    <div><h3>Windows 10 y 11, x86-64</h3>
+<pre>Expand-Archive brainz-windows-x86_64.zip .
+.\brainz.exe</pre>
+      <p>El ejecutable no está firmado, así que SmartScreen puede avisar la primera vez. Si falta <code>VCRUNTIME140.dll</code>, instala <a href="https://aka.ms/vs/17/release/vc_redist.x64.exe">Visual C++ Redistributable</a>.</p></div>
+    <div><h3>Linux, x86-64</h3>
+<pre>tar -xzf brainz-linux-x86_64.tar.gz
+./brainz</pre>
+      <p>Compilado en Ubuntu 24.04. Como root verás también la potencia de la CPU, los módulos de RAM y las GPU de otros usuarios.</p></div>
+    <div><h3>Opciones habituales</h3>
+<pre>brainz -l 5             # pausa de 5 s
+brainz --once           # una lectura en texto
+brainz -d gpu -s gpu    # tareas en GPU
+brainz -n python -u ana # por nombre y usuario</pre></div>
+    <div><h3>Teclas</h3>
+      <p><code>1</code> a <code>5</code> o Tab cambian de pestaña. <code>c</code>, <code>m</code> y <code>g</code> ordenan por CPU, RAM y memoria de GPU. Las flechas recorren tareas o dispositivos. <code>q</code> sale.</p>
+      <p style="margin-top:12px">Comprueba la descarga con <a href="https://github.com/AjRoAs/brainz/releases/latest/download/SHA256SUMS">SHA256SUMS</a>.</p></div>
+  </div>
+</section>
+
+<section class="band" id="fuentes">
+  <h2>De dónde sale cada dato</h2>
+  <table class="src">
+    <thead><tr><th>Dato</th><th>Linux</th><th>Windows</th></tr></thead>
+    <tbody>
+    <tr><th>CPU, RAM y tareas</th><td><code>/proc</code>, hwmon y RAPL</td><td><code>ntdll</code>, <code>kernel32</code> y contadores del sistema</td></tr>
+    <tr><th>GPU NVIDIA</th><td><code>nvidia-smi</code></td><td><code>nvidia-smi</code> y Direct3D</td></tr>
+    <tr><th>GPU AMD e Intel</th><td>sysfs y <code>fdinfo</code></td><td>Direct3D y contadores de GPU</td></tr>
+    <tr><th>NPU</th><td><code>intel_vpu</code> y <code>amdxdna</code></td><td>Direct3D y contadores de GPU</td></tr>
+    <tr><th>Cómputo</th><td>No disponible</td><td>OpenCL</td></tr>
+    </tbody>
+  </table>
+</section>
+</main>
+
+<footer class="band dark">
+  <p>brainz está escrito en <a href="https://blood-lang.org">Blood</a>. <a href="https://github.com/AjRoAs/brainz">Código</a>, <a href="https://github.com/AjRoAs/brainz/releases">versiones</a> y <a href="https://github.com/AjRoAs/brainz/issues">problemas</a> en GitHub.</p>
+</footer>
+
+<script>
+{
+const $=id=>document.getElementById(id);
+const heat=n=>n>=85?'var(--hot)':n>=60?'var(--warn)':'var(--ok)';
+const bar=n=>`<div class="bar"><i style="width:${n}%;background:${heat(n)}"></i></div>`;
+const meter=(l,n,t='')=>`<div class="m"><span>${l}</span>${bar(n)}<span style="color:${heat(n)}">${n}%</span><span>${t}</span></div>`;
+const table=(title,heads,rows,left=2)=>`<div class="box"><table><caption>${title}</caption><tr>${heads.map((h,i)=>`<th${i<left?' class="l"':''}>${h}</th>`).join('')}</tr>${rows.map(r=>`<tr>${r.map((c,i)=>`<td${i<left?' class="l"':''}>${c}</td>`).join('')}</tr>`).join('')}</table></div>`;
+const names=['1 Overview','2 Compute','3 Memory','4 Power','5 Tasks'];
+let tab=0,pick=2,tick=0;
+const cores=[62,18,44,9,71,33,12,88,27,5,40,16,52,21,8,36];
+const load={CPU0:34,GPU0:6,NPU0:41,GPU1:87};
+const dev=[
+ ['CPU0','AMD Ryzen 7 8700G','14.2/31.2','58C','46W','4870MHz'],
+ ['GPU0','AMD Radeon 780M Graphics','1.1/16.0','51C','4W','1100MHz'],
+ ['NPU0','NPU Compute Accelerator Device','0.9/15.6','-','2W','-'],
+ ['GPU1','NVIDIA GeForce RTX 4090','18.6/24.0','71C','391/450W','2610MHz']];
+const compute=[
+ ['GPU0','AMD Radeon 780M Graphics',12,768,'-','2900MHz','4.4','f32 f16 f64'],
+ ['NPU0','NPU Compute Accelerator Device','-','-','-','-','-','-'],
+ ['GPU1','NVIDIA GeForce RTX 4090',128,16384,512,'2520MHz','82.5','f32 f16 f64']];
+const ram=[['Memory bus','128 bit (system RAM)'],['Memory bandwidth','89.6 GB/s (system RAM)']];
+const detail=[
+ [['Memory','1.1/16.0 GiB shared'],['Temperature','51C'],['Power','4W'],['Clock','1100MHz'],['PCIe link','gen 4 x16, 31.5 GB/s (inside the chip)'],...ram],
+ [['Memory','0.9/15.6 GiB shared'],['Power','2W'],['PCIe link','gen 4 x16, 31.5 GB/s (inside the chip)'],...ram],
+ [['Memory','18.6/24.0 GiB dedicated'],['Temperature','71C'],['Power','391/450W'],['Clock','2610MHz'],['PCIe link','gen 4 x16, 31.5 GB/s'],['PCIe right now','gen 4 x16, 31.5 GB/s'],['Memory bus','384 bit'],['Memory bandwidth','1008 GB/s']]];
+const tasks=[[4211,'ana','212%',9120,'GPU1','83%',17408,'python'],[3050,'ana','34%',1204,'GPU0','4%',412,'firefox'],[4390,'ana','18%',640,'NPU0','41%',921,'camera'],[1822,'ana','12%',388,'GPU0','2%',190,'compositor'],[5120,'ana','9%',2210,'-','-','-','rustc'],[911,'root','3%',96,'-','-','-','containerd'],[1,'root','0%',14,'-','-','-','systemd']];
+const taskTable=()=>table('tasks',['PID','USER','CPU','RAM MiB','DEV','UTIL','MEM MiB','TASK'],tasks);
+const memory=()=>`<div class="box two">${meter('RAM',46,'14.2/31.2 GiB')}${meter('SWAP',4,'0.3/8.0 GiB')}</div>`;
+const views=[
+ ()=>`<div class="box"><div class="two">${meter('RAM',46,'14.2/31.2 GiB')}${cores.map((c,i)=>i<7?meter(i,c):'').join('')}</div></div>`
+   +table('devices',['DEV','NAME','LOAD','','MEM GiB','TEMP','POWER','CLOCK'],dev.map(d=>[d[0],d[1],`<div style="width:90px">${bar(load[d[0]])}</div>`,load[d[0]]+'%',...d.slice(2)]))+taskTable(),
+ ()=>`<div class="box"><table><caption>compute</caption><tr>${['DEV','NAME','UNITS','SHADERS','TENSOR','RATED','F32 TFLOPS','FORMATS'].map((h,i)=>`<th${i<2?' class="l"':''}>${h}</th>`).join('')}</tr>${compute.map((r,k)=>`<tr${k===pick?' class="on"':''}>${r.map((c,i)=>i===1?`<td class="l"><button id="d${k}" data-d="${k}" aria-pressed="${k===pick}">${c}</button></td>`:`<td${i<2?' class="l"':''}>${c}</td>`).join('')}</tr>`).join('')}</table></div>
+   <div class="box"><h3>${compute[pick][1]}</h3><div class="two">${detail[pick].map(r=>`<div class="kv"><span>${r[0]}</span>${r[1]}</div>`).join('')}</div></div>`,
+ ()=>memory()+table('memory by device',['DEV','NAME','MEMORY','USED GiB','TOTAL','FREE'],[['CPU0',dev[0][1],'system','14.2','31.2','17.0'],['GPU0',dev[1][1],'dedicated','0.3','0.4','0.1'],['GPU0',dev[1][1],'shared','0.8','15.6','14.8'],['NPU0',dev[2][1],'shared','0.9','15.6','14.7'],['GPU1',dev[3][1],'dedicated','18.6','24.0','5.4']])
+   +table('RAM modules',['SLOT','TYPE','GiB','MT/s','RATED'],[['DIMM A2','DDR5','16.0',5600,5600],['DIMM B2','DDR5','16.0',5600,5600]],1),
+ ()=>table('heat and power',['DEV','NAME','TEMP','POWER','FAN'],dev.map((d,i)=>[d[0],d[1],d[3],d[4],i===3?'62%':'-']))
+   +table('power meters',['METER','POWER'],[['Apu Power','46.3W'],['CPU Power','38.1W'],['GPU Power','4.2W'],['NPU Power','2.1W']],1),
+ taskTable];
+$('tabs').innerHTML=names.map((n,i)=>`<button role="tab" id="t${i}" aria-controls="view" data-t="${i}">${n}</button>`).join('');
+const draw=()=>{
+  const focused=document.activeElement?.id;
+  document.querySelectorAll('[data-t]').forEach((b,i)=>{b.setAttribute('aria-selected',i===tab);b.tabIndex=i===tab?0:-1});
+  const left=[...$('view').querySelectorAll('.box')].map(b=>b.scrollLeft);
+  $('view').innerHTML=views[tab]();
+  $('view').querySelectorAll('.box').forEach((b,i)=>b.scrollLeft=left[i]||0);
+  if(/^d\d$/.test(focused))$(focused)?.focus();
+};
+$('tabs').onclick=e=>{const b=e.target.closest('[data-t]');if(b){tab=+b.dataset.t;draw()}};
+$('tabs').onkeydown=e=>{const s={ArrowRight:1,ArrowLeft:4}[e.key];if(s){tab=(tab+s)%5;draw();$('t'+tab).focus();e.preventDefault()}};
+$('view').onclick=e=>{const b=e.target.closest('[data-d]');if(b){pick=+b.dataset.d;draw()}};
+$('view').onkeydown=e=>{const s={ArrowDown:1,ArrowUp:-1}[e.key];if(s&&e.target.dataset.d){pick=Math.max(0,Math.min(2,pick+s));draw();$('d'+pick).focus();e.preventDefault()}};
+draw();
+if(!matchMedia('(prefers-reduced-motion:reduce)').matches)setInterval(()=>{
+  if(document.hidden||tab!==0)return;
+  tick++;
+  const drift=(n,k)=>Math.max(1,Math.min(97,n+Math.round(6*Math.sin(tick*1.7+k*2.3))));
+  cores.forEach((n,i)=>cores[i]=drift(n,i));
+  Object.keys(load).forEach((k,i)=>load[k]=drift(load[k],i));
+  draw();
+},1500);
+}
+</script>
+</body>
+</html>

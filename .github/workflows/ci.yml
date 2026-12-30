@@ -4,6 +4,7 @@ permissions:
   contents: read
 env:
   BLOOD_VERSION: 0.0.28
+  BLOOD_CPU: generic # the binaries must run on other processors than the runner's
 jobs:
   linux:
     runs-on: ubuntu-24.04
@@ -18,7 +19,13 @@ jobs:
           echo "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  $archive" | sha256sum -c
           mkdir blood && tar -xzf "$archive" -C blood
           echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
-      - run: blood check && blood test && blood build -o brainz && ./brainz
+      - run: blood check && blood test && blood build -o brainz && ./brainz --once
+      - run: ldd brainz && tar -czf brainz-linux-x86_64.tar.gz brainz README.md
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux
+          path: brainz-linux-x86_64.tar.gz
+          if-no-files-found: error
   windows:
     runs-on: windows-2025
     steps:
@@ -35,5 +42,27 @@ jobs:
       - run: blood check
       - run: blood test
       - run: blood build -o brainz.exe
-      - run: ./brainz.exe
+      - run: ./brainz.exe --once
       - run: ./brainz.exe -n svchost -s mem -t 3
+      - run: Compress-Archive brainz.exe, README.md brainz-windows-x86_64.zip
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows
+          path: brainz-windows-x86_64.zip
+          if-no-files-found: error
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, windows]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          merge-multiple: true
+      - run: |
+          sha256sum brainz-* > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" brainz-* SHA256SUMS --verify-tag --generate-notes --title "brainz ${GITHUB_REF_NAME#v}"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}

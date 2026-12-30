@@ -1,7 +1,13 @@
 /// One view of CPU, GPU and NPU usage on Linux and Windows.
 Package {
     name: "brainz"
-    version: "0.2.0"
+    version: "0.7.0"
     entry: "brainz.main"
-    ffi: Ffi {} // std.os.Libc, to turn on escape codes in the Windows console
+    // The terminal is driven through C calls, and so are the Windows sensors.
+    ffi: Ffi { symbols: ["LoadLibraryExA", "GetProcAddress", "GetProcessHeap", "HeapAlloc", "HeapFree", "memcpy", "@indirect"] }
+    deps: [
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true },
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true },
+        Dep { name: "ui.tokens", source: .Blood },
+    ]
 }

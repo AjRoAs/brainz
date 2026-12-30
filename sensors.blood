@@ -1,9 +1,9 @@
-/// Reads every sensor: `/proc` and `/sys` for CPU, DRM GPUs and accel NPUs, `nvidia-smi` for NVIDIA.
+/// Reads every sensor. Linux: `/proc` and `/sys`. Windows: see `windows.blood`. NVIDIA: `nvidia-smi`.
 namespace brainz
 
 pub struct Device {
     pub kind: str,
-    /// PCI address, NVIDIA UUID, or sysfs name: what `Proc.dev` points at.
+    /// PCI address, NVIDIA UUID, Windows LUID or sysfs name: what `Task.dev` points at.
     pub id: str,
     pub name: str,
     pub util: Option<u64> = .None,
@@ -16,17 +16,38 @@ pub struct Device {
     pub fan: str = "",
 }
 
-pub struct Proc {
-    pub pid: str,
-    pub dev: str,
-    pub name: str,
+pub struct Host {
+    pub os: str = "",
+    pub board: str = "",
+    pub cpu: str = "",
+    pub sockets: u64 = 0,
+    pub cores: u64 = 0,
+    pub threads: u64 = 0,
+    /// Percent busy per logical core.
+    pub load: Vec<Option<u64>> = [],
+    pub ram_used: u64 = 0,
+    pub ram_total: u64 = 0,
+    pub swap_used: u64 = 0,
+    pub swap_total: u64 = 0,
+}
+
+/// One process, or one per device when it uses several.
+pub struct Task {
+    pub pid: u64,
+    pub user: str = "",
+    pub name: str = "",
+    /// 100 is one whole core.
+    pub cpu: Option<u64> = .None,
+    pub ram: u64 = 0,
+    pub dev: str = "",
     pub util: Option<u64> = .None,
     pub mem: u64 = 0,
 }
 
 pub struct Snapshot {
+    pub host: Host = Host {},
     pub devices: Vec<Device> = [],
-    pub procs: Vec<Proc> = [],
+    pub tasks: Vec<Task> = [],
     pub notes: Vec<str> = [],
 }
 
@@ -37,10 +58,12 @@ pub struct Sampler {
     prev_ns: u64,
     now_ns: u64,
     names: Map<str, str>,
+    /// CPU ticks of all cores together since the last sample.
+    ticks: u64,
 }
 
 pub fn Sampler.new() -> Sampler {
-    Sampler { prev: Map.new(), cur: Map.new(), prev_ns: 0, now_ns: 0, names: Map.new() }
+    Sampler { prev: Map.new(), cur: Map.new(), prev_ns: 0, now_ns: 0, names: Map.new(), ticks: 0 }
 }
 
 fn sat_sub(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
@@ -125,39 +148,61 @@ fn bytes_of(value: str) -> Option<u64> {
     .Some(match unit { "KiB" | "kB" => n * 1024, "MiB" => n * 1048576, _ => n })
 }
 
-fn read_cpu(mut s: Sampler) -> Device needs { std.sys.Fs } {
+/// Percent busy from a `/proc/stat` line's numbers, and the ticks that passed.
+fn Sampler.cpu_line(mut s: Sampler, key: str, numbers: str) -> (Option<u64>, u64) {
+    // user nice system idle iowait irq softirq steal; guest time is already inside user.
+    let t: Vec<u64> = []
+    for w in numbers.split(" ") { if number(w) is .Some(n) { t.push(n) } }
+    if t.len() < 8 { return (.None, 0) }
+    let total: u64 = 0
+    for i in 0..8 { total += t[i] }
+    let whole = s.delta("$key total", total) ?? 0
+    let busy = s.delta("$key busy", total - t[3] - t[4])
+    (if whole > 0 { scaled(busy_ratio(busy, whole), 100) } else { .None }, whole)
+}
+
+fn busy_ratio(busy: Option<u64>, whole: u64) -> Option<u64> {
+    match busy { .Some(b) => .Some(ratio(b, whole)), .None => .None }
+}
+
+fn mem_field(meminfo: str, key: str) -> u64 { bytes_of(field(meminfo, key, ":")) ?? 0 }
+
+fn read_host(mut s: Sampler, mut snap: Snapshot) needs { std.sys.Fs } {
     let info = read("/proc/cpuinfo")
-    let model = field(info, "model name", ":")
-    let threads: u64 = 0
+    let host = Host {
+        os: "${field(read("/etc/os-release"), "PRETTY_NAME", "=").replace("\"", "")} (${read("/proc/sys/kernel/osrelease")})",
+        board: "${read("/sys/class/dmi/id/board_vendor")} ${read("/sys/class/dmi/id/board_name")}".trim().clone(),
+        cpu: field(info, "model name", ":"),
+    }
     let mhz: u64 = 0
     for line in info.lines() {
-        if line.starts_with("processor") { threads += 1 }
         if line.starts_with("cpu MHz") {
-            let v = number(line.split(":")[1].split(".")[0]) ?? 0
-            mhz = std.num.max(mhz, v)
+            mhz = std.num.max(mhz, number(line.split(":")[1].split(".")[0]) ?? 0)
         }
     }
 
-    // user nice system idle iowait irq softirq steal; guest time is already inside user.
-    let ticks: Vec<u64> = []
-    for w in field(read("/proc/stat"), "cpu", " ").split(" ") {
-        if number(w) is .Some(n) { ticks.push(n) }
-    }
     let util: Option<u64> = .None
-    if ticks.len() >= 8 {
-        let total: u64 = 0
-        for i in 0..8 { total += ticks[i] }
-        let idle = ticks[3] + ticks[4]
-        let d_total = s.delta("cpu.total", total)
-        let d_busy = s.delta("cpu.busy", total - idle)
-        if d_total is .Some(t) { if d_busy is .Some(b) { util = .Some(ratio(b, t) / 100) } }
+    let cores: Set<str> = Set.new()
+    let sockets: Set<str> = Set.new()
+    for line in read("/proc/stat").lines() {
+        if !line.starts_with("cpu") { break }
+        let pair = std.text.split_once(line, " ") catch { NotFound => continue }
+        let load = s.cpu_line(pair.before, pair.after)
+        if pair.before == "cpu" { util = load.0; s.ticks = load.1; continue }
+        host.load.push(load.0)
+        let topo = "/sys/devices/system/cpu/${pair.before}/topology"
+        let _ = cores.insert(read("$topo/thread_siblings_list"))
+        let _ = sockets.insert(read("$topo/physical_package_id"))
     }
+    host.threads = host.load.len()
+    host.cores = cores.len()
+    host.sockets = sockets.len()
 
     let mem = read("/proc/meminfo")
-    let total = bytes_of(field(mem, "MemTotal", ":"))
-    let free = bytes_of(field(mem, "MemAvailable", ":"))
-    let used: Option<u64> = .None
-    if total is .Some(t) { if free is .Some(f) { used = .Some(sat_sub(t, f)) } }
+    host.ram_total = mem_field(mem, "MemTotal")
+    host.ram_used = sat_sub(host.ram_total, mem_field(mem, "MemAvailable"))
+    host.swap_total = mem_field(mem, "SwapTotal")
+    host.swap_used = sat_sub(host.swap_total, mem_field(mem, "SwapFree"))
 
     let temp: Option<u64> = .None
     for h in list("/sys/class/hwmon") {
@@ -178,13 +223,13 @@ fn read_cpu(mut s: Sampler) -> Device needs { std.sys.Fs } {
         }
     }
 
-    Device {
-        kind: "CPU", id: "cpu", name: "${threads}T ${if model.is_empty() { "CPU" } else { model }}",
-        util, mem_used: used, mem_total: total, temp_c: temp, watts,
+    snap.devices.push(Device {
+        kind: "CPU", id: "cpu", name: host.cpu.clone(), util, temp_c: temp, watts,
         mhz: if mhz > 0 { .Some(mhz) } else {
             scaled(read_num("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq"), 1000)
         },
-    }
+    })
+    snap.host = host
 }
 
 /// `vendor`/`device` are lowercase hex without `0x`, as `pci.ids` writes them.
@@ -306,21 +351,47 @@ pub fn parse_fdinfo(text: str) -> Option<Client> {
     })
 }
 
-/// Walks every process's open DRM/accel descriptors. Adds per-process rows, and device
-/// utilization where the driver exposes none.
-fn read_clients(mut s: Sampler, mut snap: Snapshot) needs { std.sys.Fs } {
+/// One process's CPU, RAM and owner; `.None` once it has exited.
+fn read_task(mut s: Sampler, pid: u64, users: Map<str, str>, threads: u64) -> Option<Task> needs { std.sys.Fs } {
+    // The name sits in parentheses and may itself hold spaces and parentheses.
+    let stat = std.text.rsplit_once(read("/proc/$pid/stat"), ") ") catch { NotFound => return .None }
+    let f = stat.after.split(" ")
+    if f.len() < 20 { return .None }
+    let used = (number(f[11]) ?? 0) + (number(f[12]) ?? 0)
+    // The start time keeps a reused pid from inheriting the old one's counter.
+    let cpu = match s.delta("task $pid ${f[19]}", used) {
+        .Some(d) if s.ticks > 0 => Option.Some(d * threads * 100 / s.ticks),
+        _ => Option<u64>.None,
+    }
+    let status = read("/proc/$pid/status")
+    let uid = field(status, "Uid", ":").split("\t")[0].clone()
+    .Some(Task {
+        pid, cpu, user: users.lookup(uid) ?? uid, name: read("/proc/$pid/comm"),
+        ram: bytes_of(field(status, "VmRSS", ":")) ?? 0,
+    })
+}
+
+/// Lists every process. Its open DRM/accel descriptors say which devices it uses, and give
+/// device utilization where the driver exposes none.
+fn read_tasks(mut s: Sampler, mut snap: Snapshot) needs { std.sys.Fs } {
     let load: Map<str, u64> = Map.new() // "dev engine" -> hundredths of a percent
     let seen: Set<str> = Set.new()
     let denied = false
-    for pid in list("/proc") {
-        if number(pid) is .None { continue }
+    let users: Map<str, str> = Map.new()
+    for line in read("/etc/passwd").lines() {
+        let c = line.split(":")
+        if c.len() > 2 { users.insert(c[2].clone(), c[0].clone()) }
+    }
+    for entry in list("/proc") {
+        let .Some(pid) = number(entry) else { continue }
+        let .Some(task) = read_task(mut s, pid, users, snap.host.threads) else { continue }
         let fds = std.sys.Fs.list("/proc/$pid/fd") catch {
             std.sys.IoError { kind, .. } => {
                 if kind is .Denied | .NotPermitted { denied = true }
-                continue
+                []
             },
         }
-        let rows: Vec<Proc> = []
+        let rows: Vec<Task> = []
         for fd in fds {
             let target = std.sys.Fs.read_link("/proc/$pid/fd/${fd.name}") ?? ""
             if !target.starts_with("/dev/dri/") && !target.starts_with("/dev/accel/") { continue }
@@ -351,11 +422,12 @@ fn read_clients(mut s: Sampler, mut snap: Snapshot) needs { std.sys.Fs } {
                 }
             }
             if !merged {
-                rows.push(Proc { pid: pid.clone(), dev: c.dev.clone(), name: read("/proc/$pid/comm"), util, mem: c.mem })
+                rows.push(Task { dev: c.dev.clone(), util, mem: c.mem, ..task.clone() })
             }
         }
         for r in mut rows { r.util = scaled(r.util, 100) }
-        snap.procs.append_move(move rows)
+        if rows.is_empty() { rows.push(task) }
+        snap.tasks.append_move(move rows)
     }
 
     let partial = false
@@ -369,7 +441,7 @@ fn read_clients(mut s: Sampler, mut snap: Snapshot) needs { std.sys.Fs } {
         }
     }
     if partial { snap.notes.push("UTIL of some devices only counts your own processes; run as root for all") }
-    else if denied { snap.notes.push("other users' GPU/NPU processes are hidden; run as root to see them") }
+    else if denied && snap.devices.len() > 1 { snap.notes.push("other users' GPU/NPU use is hidden; run as root to see it") }
 }
 
 /// Parses `nvidia-smi --query-gpu` CSV in the column order `read_nvidia` asks for.
@@ -399,7 +471,8 @@ fn nvidia_smi(query: str, mut notes: Vec<str>) -> str needs { std.sys.Process } 
     cmd.timeout_ns = 5000000000
     try { std.sys.Process.run(cmd)?.stdout } catch {
         std.sys.IoError { kind, .. } => {
-            if !(kind is .NotFound) { notes.push("nvidia-smi did not answer") }
+            // Denied: an unreadable PATH directory, not a broken driver.
+            if !(kind is .NotFound | .Denied) { notes.push("nvidia-smi did not answer") }
             ""
         },
         std.sys.Nonzero { output } => {
@@ -409,20 +482,32 @@ fn nvidia_smi(query: str, mut notes: Vec<str>) -> str needs { std.sys.Process } 
     }
 }
 
-fn read_nvidia(mut snap: Snapshot) needs { std.sys.Process, std.sys.Fs } {
+fn read_nvidia(mut snap: Snapshot) needs { std.sys.Process } {
     let gpus = parse_nvidia(nvidia_smi(
         "--query-gpu=uuid,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit,clocks.gr,fan.speed",
         mut snap.notes,
     ))
     if gpus.is_empty() { return }
     snap.devices.append_move(move gpus)
+}
+
+/// Marks the tasks that use an NVIDIA GPU. Runs last, over the finished task list.
+fn read_nvidia_tasks(mut snap: Snapshot) needs { std.sys.Process } {
     // shortcut: lists CUDA/compute processes only, link NVML if graphics ones are needed.
     for line in nvidia_smi("--query-compute-apps=gpu_uuid,pid,used_memory", mut snap.notes).lines() {
         let c = line.split(",")
         if c.len() != 3 { continue }
-        let pid = c[1].trim()
-        let name = read("/proc/$pid/comm")
-        snap.procs.push(Proc { pid, dev: c[0].trim(), name, mem: (number(c[2]) ?? 0) * 1048576 })
+        let pid = number(c[1]) ?? 0
+        let dev = c[0].trim().clone()
+        let mem = (number(c[2]) ?? 0) * 1048576
+        let extra: Option<Task> = .None
+        let placed = false
+        for t in mut snap.tasks {
+            if t.pid != pid || placed { continue }
+            if t.dev.is_empty() { t.dev = dev.clone(); t.mem = mem; placed = true }
+            else { extra = .Some(Task { dev: dev.clone(), util: .None, mem, ..t.clone() }) }
+        }
+        if !placed { snap.tasks.push(extra ?? Task { pid, dev, mem }) }
     }
 }
 
@@ -432,7 +517,11 @@ pub fn Sampler.sample(mut s: Sampler) -> Snapshot needs { std.sys.Fs, std.sys.Pr
     s.prev_ns = s.now_ns
     s.now_ns = std.sys.Clock.now()
     let snap = Snapshot {}
-    snap.devices.push(read_cpu(mut s))
+    if std.os.target() is .Windows {
+        read_windows(mut snap)
+        return snap
+    }
+    read_host(mut s, mut snap)
     read_nvidia(mut snap)
     let have_nvidia = snap.devices.len() > 1
     for card in list("/sys/class/drm") {
@@ -445,7 +534,7 @@ pub fn Sampler.sample(mut s: Sampler) -> Snapshot needs { std.sys.Fs, std.sys.Pr
         snap.devices.push(read_gpu(mut s, card, driver))
     }
     for accel in list("/sys/class/accel") { snap.devices.push(read_npu(mut s, accel)) }
-    read_clients(mut s, mut snap)
-    snap.procs.sort_by_key { p => std.u64.MAX - p.mem }
+    read_tasks(mut s, mut snap)
+    if have_nvidia { read_nvidia_tasks(mut snap) }
     snap
 }

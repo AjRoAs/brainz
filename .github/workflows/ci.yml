@@ -1,0 +1,39 @@
+name: ci
+on: push
+permissions:
+  contents: read
+env:
+  BLOOD_VERSION: 0.0.28
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install Blood
+        run: |
+          base=https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION
+          archive=blood-$BLOOD_VERSION-linux-x86_64.tar.gz
+          cd "$RUNNER_TEMP"
+          curl -fsSLO "$base/$archive"
+          echo "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  $archive" | sha256sum -c
+          mkdir blood && tar -xzf "$archive" -C blood
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      - run: blood check && blood test && blood build -o brainz && ./brainz
+  windows:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install Blood
+        run: |
+          $base = "https://github.com/anomalyco/blood/releases/download/v$env:BLOOD_VERSION"
+          $zip = "$env:RUNNER_TEMP\blood.zip"
+          Invoke-WebRequest "$base/blood-$env:BLOOD_VERSION-windows-x86_64.zip" -OutFile $zip
+          if ((Get-FileHash $zip).Hash -ne '096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b') { throw 'checksum mismatch' }
+          Expand-Archive $zip "$env:RUNNER_TEMP\blood"
+          $exe = Get-ChildItem "$env:RUNNER_TEMP\blood" -Recurse -Filter blood.exe | Select-Object -First 1
+          $exe.DirectoryName >> $env:GITHUB_PATH
+      - run: blood check
+      - run: blood test
+      - run: blood build -o brainz.exe
+      - run: ./brainz.exe
+      - run: ./brainz.exe -n svchost -s mem -t 3

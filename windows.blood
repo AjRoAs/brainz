@@ -1,33 +1,5 @@
-/// Windows sensors: one PowerShell run prints raw CIM rows as tab-separated text, parsed here.
-/// CIM class names, unlike `Get-Counter` paths, are the same in every display language.
+/// Windows sensors: turns the rows `winapi.blood` prints into a snapshot.
 namespace brainz
-
-/// No double quotes inside: the script travels as one command-line argument.
-const WINDOWS_SCRIPT: str = r"
-$ErrorActionPreference = 'SilentlyContinue'
-try { [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false } catch {}
-function Row { $args -join [char]9 }
-Row 'begin'
-$o = Get-CimInstance Win32_OperatingSystem
-Row 'os' ('' + $o.Caption + ' (' + $o.Version + ')')
-Row 'ram' $o.TotalVisibleMemorySize $o.FreePhysicalMemory
-$b = Get-CimInstance Win32_BaseBoard
-Row 'board' ('' + $b.Manufacturer + ' ' + $b.Product)
-Get-CimInstance Win32_Processor | ForEach-Object { Row 'cpu' $_.Name.Trim() $_.NumberOfCores $_.NumberOfLogicalProcessors $_.CurrentClockSpeed }
-Get-CimInstance Win32_PageFileUsage | ForEach-Object { Row 'swap' $_.AllocatedBaseSize $_.CurrentUsage }
-Get-CimInstance Win32_PerfFormattedData_PerfOS_Processor | ForEach-Object { Row 'core' $_.Name $_.PercentProcessorTime }
-Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\DirectX' | Get-ItemProperty | Where-Object { $_.AdapterLuid } | ForEach-Object {
-  Row 'adapter' ('0x{0:x8}_0x{1:x8}' -f ($_.AdapterLuid -shr 32), ($_.AdapterLuid -band 4294967295)) $_.Description $_.DedicatedVideoMemory }
-Get-CimInstance Win32_PnPEntity -Filter 'PNPClass = ''ComputeAccelerator''' | ForEach-Object { Row 'npu' $_.Name }
-Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUAdapterMemory | ForEach-Object { Row 'gpumem' $_.Name $_.DedicatedUsage $_.SharedUsage }
-Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine | ForEach-Object { Row 'engine' $_.Name $_.UtilizationPercentage }
-Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUProcessMemory | ForEach-Object { Row 'procmem' $_.Name $_.DedicatedUsage $_.SharedUsage }
-$u = @{}
-try { Get-Process -IncludeUserName -ErrorAction Stop | ForEach-Object { $u[[int]$_.Id] = $_.UserName } } catch {}
-Get-CimInstance Win32_PerfFormattedData_PerfProc_Process | Where-Object { $_.IDProcess -ne 0 } | ForEach-Object {
-  Row 'task' $_.IDProcess $_.Name $_.PercentProcessorTime $_.WorkingSet $u[[int]$_.IDProcess] }
-Row 'end'
-"
 
 /// The part of a counter name after `<key>_`: `pid_12_luid_0x0_0xc2f4_phys_0` has pid `12`.
 fn name_part(name: str, key: str) -> str {
@@ -52,26 +24,32 @@ fn lift(mut m: Map<str, u64>, key: str, value: u64) {
     m.insert(key.clone(), most)
 }
 
-/// Builds the snapshot from the script's rows. `snap.devices` may already hold `nvidia-smi`'s GPUs.
+/// OpenCL and Direct3D disagree on spaces: `Radeon (TM)`, `Radeon(TM)`.
+fn same_name(a: str, b: str) -> bool { a.replace(" ", "") == b.replace(" ", "") }
+
+fn known(value: Option<u64>) -> Option<u64> { if (value ?? 0) == 0 { .None } else { value } }
+
+/// Builds the snapshot from the rows. `snap.devices` may already hold `nvidia-smi`'s GPUs.
 pub fn parse_windows(text: str, mut snap: Snapshot) {
     let host = Host {}
     let mhz: Option<u64> = .None
     let total: Option<u64> = .None
-    let adapters: Map<str, (str, u64)> = Map.new() // luid -> name, VRAM
-    let npus: Vec<str> = []
-    let luids: Vec<str> = []
+    let adapters: Vec<Device> = []
+    let compute: Vec<Vec<str>> = []
+    let details: Vec<Vec<str>> = []
+    let counted = false // whether the counters are in yet
     let dedicated: Map<str, u64> = Map.new()
     let shared: Map<str, u64> = Map.new()
     let engines: Map<str, u64> = Map.new() // "luid engine" -> percent, summed over processes
-    let kinds: Map<str, str> = Map.new() // luid -> its engine types
     let use_pct: Map<str, u64> = Map.new() // "pid luid" -> its busiest engine
     let use_mem: Map<str, u64> = Map.new()
+    let cores: Vec<(u64, u64, Option<u64>)> = [] // processor group, number, percent
     let tasks: Vec<Task> = []
 
     for line in text.lines() {
         let c: Vec<str> = []
         for w in line.split("\t") { c.push(w.trim().clone()) }
-        while c.len() < 6 { c.push("") }
+        while c.len() < 12 { c.push("") }
         let name = std.text.ascii_lower_str(c[1])
         let luid = name_part(name, "luid")
         let a = number(c[2]) ?? 0
@@ -80,77 +58,122 @@ pub fn parse_windows(text: str, mut snap: Snapshot) {
             "os" => host.os = c[1].clone(),
             "board" => host.board = c[1].clone(),
             "ram" => {
-                host.ram_total = (number(c[1]) ?? 0) * 1024
-                host.ram_used = sat_sub(host.ram_total, a * 1024)
+                host.ram_total = number(c[1]) ?? 0
+                host.ram_used = sat_sub(host.ram_total, a)
             },
             "swap" => {
-                host.swap_total += (number(c[1]) ?? 0) * 1048576
-                host.swap_used += a * 1048576
+                host.swap_total += number(c[1]) ?? 0
+                host.swap_used += a
             },
             "cpu" => {
                 host.cpu = c[1].clone()
-                host.sockets += 1
-                host.cores += a
-                host.threads += b
-                mhz = number(c[4])
+                host.sockets = a
+                host.cores = b
+                host.threads = number(c[4]) ?? 0
             },
-            "core" => if name == "_total" { total = number(c[2]) } else { host.load.push(number(c[2])) },
-            "adapter" => adapters.insert(name, (c[2].clone(), b)),
-            "npu" => npus.push(c[1].clone()),
+            "dimm" => host.modules.push(Module {
+                slot: c[1].clone(), kind: c[2].clone(), bytes: b,
+                speed: number(c[4]) ?? 0, rated: number(c[5]) ?? 0, maker: c[6].clone(), part: c[7].clone(), bits: number(c[8]) ?? 0,
+            }),
+            "core" => if name == "_total" { total = number(c[2]) } else {
+                let at = name.split(",") // `0,10`
+                cores.push((number(at[0]) ?? 0, number(at[at.len() - 1]) ?? 0, number(c[2])))
+            },
+            "mhz" => mhz = number(c[1]),
+            // One meter per core would bury the rest.
+            "rail" => if name != "_total" && !name.ends_with("_core") { host.rails.push((c[1].clone(), a)) },
+            // Tenths of a kelvin; firmware without a sensor reports 0.
+            "zone" => if name != "_total" && a > 2732 { host.zones.push((c[1].clone(), (a - 2732) / 10)) },
+            "adapter" => adapters.push(Device {
+                kind: c[5].clone(), id: name, name: c[2].clone(), integrated: c[6] == "integrated", slot: c[11].clone(),
+                mem_total: known(number(c[3])), shared_total: known(number(c[4])),
+                temp_c: known(number(c[7])), mhz: known(number(c[8])), mem_mhz: known(number(c[9])),
+                fan: if (number(c[10]) ?? 0) == 0 { "" } else { "${c[10]}rpm" },
+            }),
+            "compute" => compute.push(c),
+            "detail" => details.push(c),
             "gpumem" => {
-                if !luids.contains(luid) { luids.push(luid.clone()) }
+                counted = true
                 bump(mut dedicated, luid, a)
                 bump(mut shared, luid, b)
             },
             "engine" => {
-                if !luids.contains(luid) { luids.push(luid.clone()) }
                 bump(mut engines, "$luid ${name_part(name, "eng")}", a)
-                let seen = kinds.lookup(luid) ?? ""
-                seen.push(" ${name_part(name, "engtype")}")
-                kinds.insert(luid.clone(), seen)
                 lift(mut use_pct, "${name_part(name, "pid")} $luid", a)
             },
             "procmem" => bump(mut use_mem, "${name_part(name, "pid")} $luid", a + b),
             "task" => {
                 let account = c[5].split("\\") // DOMAIN\user
                 tasks.push(Task {
-                pid: number(c[1]) ?? 0, name: c[2].clone(), cpu: number(c[3]),
-                ram: number(c[4]) ?? 0, user: account[account.len() - 1].clone(),
+                    pid: number(c[1]) ?? 0, name: c[2].clone(), cpu: number(c[3]),
+                    ram: number(c[4]) ?? 0, user: account[account.len() - 1].clone(),
                 })
             },
             _ => {},
         }
     }
 
-    let devices: Vec<Device> = [Device { kind: "CPU", id: "cpu", name: host.cpu.clone(), util: total, mhz }]
+    // Windows may list them as text: 0, 1, 10, 11, 2.
+    cores.sort_by_key { core => (core.0, core.1) }
+    for core in cores { host.load.push(core.2) }
+    if host.threads == 0 { host.threads = host.load.len() }
+
+    let npus: u64 = 0
+    let chips: u64 = 0 // integrated GPUs
+    for d in adapters { if d.kind == "NPU" { npus += 1 } else if d.integrated { chips += 1 } }
+    let package: Option<u64> = .None
+    let apu = false
+    for r in host.rails {
+        if r.0.starts_with("RAPL_Package") && r.0.ends_with("_PKG") { package = .Some((package ?? 0) + r.1) }
+        if r.0 == "Apu Power" { apu = true }
+    }
+
+    let devices: Vec<Device> = [Device {
+        kind: "CPU", id: "cpu", name: host.cpu.clone(), util: total, mhz, watts: scaled(package, 1000),
+        integrated: true, shared_used: .Some(host.ram_used), shared_total: .Some(host.ram_total),
+    }]
     let nvidia = std.mem.replace(mut snap.devices, [])
-    for luid in luids {
-        let known = adapters.lookup(luid) ?? ("", 0)
-        // Windows' software renderer.
-        if known.0 == "Microsoft Basic Render Driver" { continue }
-        let claimed = false
-        for d in mut nvidia {
-            // nvidia-smi knows more; only its id changes, so tasks can point at it.
-            if !claimed && d.id.starts_with("GPU-") && d.name == known.0 { d.id = luid.clone(); claimed = true }
+    for d in mut adapters {
+        if counted {
+            if d.mem_total is .Some(_) { d.mem_used = .Some(dedicated.lookup(d.id) ?? 0) }
+            d.shared_used = .Some(shared.lookup(d.id) ?? 0)
         }
-        if claimed { continue }
-        let busiest: Option<u64> = .None
         for e in engines.entries() {
-            if e.0.starts_with("$luid ") { busiest = .Some(std.num.max(busiest ?? 0, std.num.min(e.1, 100))) }
+            if e.0.starts_with("${d.id} ") { d.util = .Some(std.num.max(d.util ?? 0, std.num.min(e.1, 100))) }
         }
-        // An NPU is an adapter that cannot draw.
-        let types = kinds.lookup(luid) ?? ""
-        let npu = npus.contains(known.0) || types.contains("neural") || (!types.is_empty() && !types.contains("3d"))
-        let own = dedicated.lookup(luid) ?? 0
-        // Integrated chips work out of shared memory; their "dedicated" part is a token amount.
-        let discrete = known.1 >= 536870912
-        devices.push(Device {
-            kind: if npu { "NPU" } else { "GPU" }, id: luid.clone(),
-            name: if known.0.is_empty() && npu && npus.len() == 1 { npus[0].clone() } else { known.0 },
-            util: busiest,
-            mem_used: .Some(if discrete { own } else { own + (shared.lookup(luid) ?? 0) }),
-            mem_total: if discrete { .Some(known.1) } else { .None },
-        })
+        // The processor's own meter: its "GPU" is the one inside it, never a separate card.
+        for r in host.rails {
+            if apu && ((r.0 == "NPU Power" && d.kind == "NPU" && npus == 1) || (r.0 == "GPU Power" && d.kind == "GPU" && d.integrated && chips == 1)) {
+                d.watts = .Some(r.1 / 1000)
+            }
+        }
+        for c in compute {
+            if d.kind != "GPU" || !(c[1] == d.id || same_name(c[1], d.name)) { continue }
+            d.units = known(number(c[2]))
+            d.shaders = known(number(c[3]))
+            d.tensors = known(number(c[4]))
+            d.peak_mhz = known(number(c[5]))
+            d.types = c[6].clone()
+        }
+        for r in details {
+            if !(r[1] == d.id || r[1] == d.slot || same_name(r[1], d.name)) { continue }
+            // A chip inside the processor claims a slot's lanes, but has none.
+            if d.integrated && r[2] == "PCIe supported" { continue }
+            d.note(r[2], if d.integrated && r[2] == "PCIe link" && !r[3].is_empty() { "${r[3]} (inside the chip)" } else { r[3].clone() })
+        }
+        let claimed = false
+        for n in mut nvidia {
+            // nvidia-smi knows more about its own; tasks still point at the Windows id.
+            if claimed || !n.id.starts_with("GPU-") || !same_name(n.name, d.name) { continue }
+            n = Device {
+                id: d.id.clone(), shared_used: d.shared_used, shared_total: d.shared_total,
+                units: d.units, shaders: d.shaders, tensors: d.tensors, peak_mhz: d.peak_mhz, types: d.types.clone(), slot: d.slot.clone(), ..n.clone()
+            }
+            let own = std.mem.replace(mut n.details, d.details.clone())
+            for r in own { n.note(r.0, r.1) }
+            claimed = true
+        }
+        if !claimed { devices.push(d.clone()) }
     }
     devices.append_move(move nvidia)
 
@@ -170,21 +193,68 @@ pub fn parse_windows(text: str, mut snap: Snapshot) {
     snap.devices = devices
 }
 
-// shortcut: starts PowerShell for every reading, so -l refreshes take a few seconds each;
-// call PDH and DXGI directly if that is too slow.
-fn read_windows() -> Snapshot needs { std.sys.Process } {
+struct Reader { win: Win = Win {}, sampler: Sampler = Sampler.new(), counters: Counters = Counters {}, fixed: str = "" }
+
+fn Reader.next(mut r: Reader) -> Snapshot needs { WinSys, std.sys.Process, std.sys.Clock } {
+    r.sampler.tick()
+    let rows = r.fixed.clone()
+    r.win.adapter_rows(mut rows)
+    r.win.host_rows(mut r.sampler, mut rows)
+    r.counters.rows(mut r.win, mut rows)
     let snap = Snapshot {}
     read_nvidia(mut snap)
-    let cmd = std.sys.command("powershell.exe")
-    cmd.args = ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_SCRIPT.clone()]
-    cmd.timeout_ns = 60000000000
-    let text = try { std.sys.Process.run(cmd)?.stdout } catch {
-        std.sys.IoError { .. } => { snap.notes.push("powershell.exe did not run"); "" },
-        std.sys.Nonzero { output } => {
-            snap.notes.push("powershell.exe: ${output.stderr.trim()}")
-            output.stdout.clone()
-        },
-    }
-    parse_windows(text, mut snap)
+    parse_windows(rows, mut snap)
     snap
+}
+
+/// Adds the child's output to `into`; `false` once there is no more to wait for.
+fn drain(mut child: std.sys.IoChild, mut into: std.bytes.Bytes, wait_ns: u64) -> bool {
+    while true {
+        let n = child.read_stdout_within(mut into, wait_ns) catch {
+            std.sys.IoError { kind, .. } => return kind is .TimedOut,
+        }
+        if n == 0 { return false }
+    }
+    false
+}
+
+/// With `early`, first emits what is quick to read, so there is something to look at.
+fn watch_windows(pause: std.time.Duration, early: bool, emit: |move Snapshot| -> bool) needs { WinSys, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let cmd = std.sys.command(std.sys.Process.self_path() ?? "")
+    cmd.args = ["--compute-rows"]
+    let spawned = try std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: false,
+    })
+    match move spawned {
+        .Ok(child) => {
+            let child = move child
+            defer child.abort()
+            follow_windows(pause, early, emit) { mut into, wait_ns => drain(mut child, mut into, wait_ns) }
+        },
+        .Err(_) => follow_windows(pause, early, emit) { _, _ => false },
+    }
+}
+
+fn follow_windows(pause: std.time.Duration, early: bool, emit: |move Snapshot| -> bool, compute: |mut std.bytes.Bytes, u64| -> bool) needs { WinSys, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let r = Reader {}
+    r.fixed = r.win.fixed_rows()
+    let first = r.next()
+    if early {
+        if !emit(move first) { return }
+        // Loads need two readings some time apart.
+        std.tasks.sleep(std.time.millis(250)) catch { std.tasks.Cancelled => return }
+        if !emit(r.next()) { return }
+    }
+    r.counters.open(mut r.win)
+    std.tasks.sleep(std.time.millis(300)) catch { std.tasks.Cancelled => return }
+    let got = std.bytes.Bytes.new()
+    let waiting = compute(mut got, if early { 0 } else { 5000000000 })
+    if !waiting { r.fixed.push(std.text.from_utf8_lossy(got.view_of())) }
+    while emit(r.next()) {
+        std.tasks.sleep(pause) catch { std.tasks.Cancelled => return }
+        if waiting {
+            waiting = compute(mut got, 0)
+            if !waiting { r.fixed.push(std.text.from_utf8_lossy(got.view_of())) }
+        }
+    }
 }

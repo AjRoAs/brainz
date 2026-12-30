@@ -6,7 +6,7 @@ const GIB: u64 = 1073741824
 layer FakeSmi: std.sys.Process {
     fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
         let out = if cmd.args[0].starts_with("--query-gpu") {
-            "GPU-aa, NVIDIA GeForce RTX 4090, 87, 20480, 24564, 71, 390.55, 450.00, 2610, 62\n"
+            "GPU-aa, NVIDIA GeForce RTX 4090, 87, 20480, 24564, 71, 390.55, 450.00, 2610, 62, 10501, 617.42, 1, 4, 16\n"
         } else { "GPU-aa, 42, 18000\n" }
         std.sys.Output { status: std.sys.Exit.Code { code: 0 }, stdout: out, stderr: "" }
     }
@@ -61,6 +61,8 @@ test "one table covers CPU, NVIDIA, AMD, Intel and both NPU drivers" {
         put("$amd/gpu_busy_percent", "55\n")?
         put("$amd/mem_info_vram_used", "${GIB * 6}\n")?
         put("$amd/mem_info_vram_total", "${GIB * 24}\n")?
+        put("$amd/current_link_speed", "16.0 GT/s PCIe\n")?
+        put("$amd/current_link_width", "16\n")?
         put("$amd/hwmon/hwmon3/temp1_input", "64000\n")?
         put("$amd/hwmon/hwmon3/power1_average", "210000000\n")?
         put("$amd/hwmon/hwmon3/freq1_input", "2500000000\n")?
@@ -127,19 +129,20 @@ test "one table covers CPU, NVIDIA, AMD, Intel and both NPU drivers" {
         assert radeon.temp_c == .Some(64)
         assert radeon.watts == .Some(210)
         assert radeon.mhz == .Some(2500)
+        assert radeon.details.contains(("PCIe link", "gen 4 x16, 31.5 GB/s")) && radeon.details.contains(("PCI id", "1002 744c"))
         let xe = find(snap, "0000:04:00.0")
         assert xe.util == .Some(40)
         assert xe.watts == .Some(90)
         let npu = find(snap, "0000:00:0b.0")
         assert npu.kind == "NPU"
         assert npu.util == .Some(25)
-        assert npu.mem_used == .Some(GIB)
+        assert npu.shared_used == .Some(GIB)
         assert find(snap, "0000:c5:00.1").name == "NPU Strix"
         assert find(snap, "0000:c5:00.1").util is .None
 
         // pid 42 uses two devices, so it has two rows; pid 7 uses none.
         assert snap.tasks.len() == 3
-        let table = render(snap, Map.new(), Cli {})
+        let table = render(snap, Cli {})
         assert table.contains("NVIDIA GeForce RTX 4090")
         assert table.contains("6.0/24.0")
         assert table.contains("NPU1")
@@ -148,13 +151,13 @@ test "one table covers CPU, NVIDIA, AMD, Intel and both NPU drivers" {
         assert table.contains("42       ana          50%    3        GPU2  40%   2        game")
         assert table.contains("42       ana          50%    3        GPU0  -     18000    game")
 
-        assert render(snap, Map.new(), Cli { name: .Some("IDLE") }).contains("1 of 1 tasks")
-        assert render(snap, Map.new(), Cli { pid: [42] }).contains("2 of 2 tasks")
-        assert render(snap, Map.new(), Cli { user: .Some("root") }).contains("0 of 0 tasks")
-        assert render(snap, Map.new(), Cli { dev: .Some("gpu") }).contains("2 of 2 tasks")
-        assert render(snap, Map.new(), Cli { dev: .Some("gpu2") }).contains("1 of 1 tasks")
-        assert render(snap, Map.new(), Cli { dev: .Some("npu") }).contains("0 of 0 tasks")
-        assert render(snap, Map.new(), Cli { top: .Some(1), sort: .Some(.Gpu) }).contains("1 of 3 tasks")
+        assert render(snap, Cli { name: .Some("IDLE") }).contains("1 of 1 tasks")
+        assert render(snap, Cli { pid: [42] }).contains("2 of 2 tasks")
+        assert render(snap, Cli { user: .Some("root") }).contains("0 of 0 tasks")
+        assert render(snap, Cli { dev: .Some("gpu") }).contains("2 of 2 tasks")
+        assert render(snap, Cli { dev: .Some("gpu2") }).contains("1 of 1 tasks")
+        assert render(snap, Cli { dev: .Some("npu") }).contains("0 of 0 tasks")
+        assert render(snap, Cli { top: .Some(1), sort: .Some(.Gpu) }).contains("1 of 3 tasks")
     }
 }
 
@@ -178,7 +181,7 @@ test "fdinfo nanoseconds and engine capacity" {
 }
 
 test "nvidia-smi columns it cannot fill" {
-    let d = parse_nvidia("GPU-b, Tesla T4, [N/A], 10, 16384, 40, [Not Supported], 70.00, 300, [N/A]\nFailed to initialize NVML\n")
+    let d = parse_nvidia("GPU-b, Tesla T4, [N/A], 10, 16384, 40, [Not Supported], 70.00, 300, [N/A], 5001, 550.1, [N/A], [N/A], [N/A]\nFailed to initialize NVML\n")
     assert d.len() == 1
     assert d[0].util is .None
     assert d[0].watts is .None
@@ -197,16 +200,32 @@ test "Windows rows become the same snapshot" {
     let text = """
 begin
 os	Microsoft Windows 11 Pro (10.0.26100)
-ram	16777216	12582912
+ram	${16 * GIB}	${12 * GIB}
 board	ASUS PRIME
-cpu	AMD Ryzen 7	8	16	3800
-swap	2048	1024
-core	0	90
+cpu	AMD Ryzen 7	1	8	16
+dimm	DIMM 0 CHANNEL A	DDR5	${8 * GIB}	5600	6000	Samsung	M425	64
+swap	2147483648	1073741824
+core	0,0	90
+core	0,10	30
+core	0,2	20
 core	_Total	12
-adapter	0x00000000_0x0000a1b2	NVIDIA GeForce RTX 4090	25757220864
-adapter	0x00000000_0x0000c3d4	Intel(R) AI Boost	0
-adapter	0x00000000_0x0000e5f6	Intel(R) Graphics	134217728
-npu	Intel(R) AI Boost
+mhz	3800
+rail	Apu Power	9500
+rail	GPU Power	2400
+rail	NPU Power	1100
+rail	RAPL_Package0_PKG	9400
+rail	RAPL_Package0_Core0_CORE	300
+zone	\\_TZ.TZ01	3112
+zone	\\_TZ.TZ02	0
+adapter	0x00000000_0x0000a1b2	NVIDIA GeForce RTX 4090	25757220864	${8 * GIB}	GPU	discrete	0	0	10000	0	63:00.0
+adapter	0x00000000_0x0000c3d4	Intel(R) AI Boost	0	${8 * GIB}	NPU	integrated	0	0	0	0
+adapter	0x00000000_0x0000e5f6	Radeon(TM) 860M	134217728	${8 * GIB}	GPU	integrated	38	965	2800	0
+compute	0x00000000_0x0000a1b2	128	16384	512	2520	f32 f16 f64
+compute	Radeon (TM) 860M	8	512	0	3000	f32 f16
+detail	63:00.0	Driver	32.0.16.1742 (2026-10-05)
+detail	63:00.0	PCIe link	gen 1 x16, 4.0 GB/s
+detail	63:00.0	Memory bus	384 bit
+detail	Radeon (TM) 860M	PCIe link	gen 4 x16, 31.5 GB/s
 gpumem	$amd	1000	0
 gpumem	$npu	0	1048576
 gpumem	$igpu	1048576	2097152
@@ -220,21 +239,114 @@ task	11	camera	0	1048576
 task	12	notepad	0	1048576	
 end
 """
-    let snap = Snapshot { devices: parse_nvidia("GPU-aa, NVIDIA GeForce RTX 4090, 87, 20480, 24564, 71, 390.55, 450.00, 2610, 62") }
+    let snap = Snapshot { devices: parse_nvidia("GPU-aa, NVIDIA GeForce RTX 4090, 87, 20480, 24564, 71, 390.55, 450.00, 2610, 62, 10501, 617.42, 1, 4, 16") }
     parse_windows(text, mut snap)
-    assert snap.host.cores == 8 && snap.host.threads == 16 && snap.host.load == [.Some(90)]
+    assert snap.host.cores == 8 && snap.host.threads == 16 && snap.host.load == [.Some(90), .Some(20), .Some(30)]
     assert snap.host.ram_used == 4 * GIB
     assert snap.devices.len() == 4
-    assert snap.devices[0].util == .Some(12)
+    assert snap.devices[0].util == .Some(12) && snap.devices[0].mhz == .Some(3800)
     let ai = find(snap, "0x00000000_0x0000c3d4")
     assert ai.kind == "NPU" && ai.name == "Intel(R) AI Boost"
     assert ai.util == .Some(50)
-    assert find(snap, "0x00000000_0x0000e5f6").mem_used == .Some(3145728)
+    assert ai.watts == .Some(1)
+    let chip = find(snap, "0x00000000_0x0000e5f6")
+    assert chip.mem_used == .Some(1048576) && chip.shared_used == .Some(2097152)
+    assert chip.temp_c == .Some(38) && chip.mhz == .Some(965) && chip.units == .Some(8)
+    // The processor's GPU meter is this one's, not the card's.
+    assert chip.watts == .Some(2)
     // nvidia-smi's richer row wins, and tasks still find it.
-    assert find(snap, "0x00000000_0x0000a1b2").watts == .Some(390)
-    let table = render(snap, Map.new(), Cli { dev: .Some("gpu") })
+    let card = find(snap, "0x00000000_0x0000a1b2")
+    assert card.watts == .Some(390) && card.tensors == .Some(512) && card.shared_total == .Some(8 * GIB)
+    assert snap.devices[0].watts == .Some(9)
+    // Windows' details stay, but nvidia-smi knows the link better.
+    let about = detail_rows(card, snap.host)
+    assert about.contains(("Driver", "32.0.16.1742 (2026-10-05)")) && about.contains(("Memory bus", "384 bit"))
+    assert about.contains(("PCIe link", "gen 4 x16, 31.5 GB/s")) && about.contains(("PCIe right now", "gen 1 x16, 4.0 GB/s"))
+    let inside = detail_rows(chip, snap.host)
+    assert inside.contains(("PCIe link", "gen 4 x16, 31.5 GB/s (inside the chip)"))
+    assert inside.contains(("Memory bandwidth", "44.8 GB/s (system RAM)"))
+    assert snap.host.zones.len() == 1 && snap.host.zones[0].1 == 38
+    assert snap.host.rails.len() == 4
+    let labels = label_devices(snap.devices)
+    assert compute_table(snap, labels).rows[2][6] == "82.5"
+    // 24 GiB of its own, 4 used; then 8 it may share.
+    let memory = memory_table(snap, labels).rows
+    assert memory[0][2] == "system" && memory[0][5] == "12.0"
+    let text = render(snap, Cli {})
+    assert text.contains("dedicated") && text.contains("DDR5") && text.contains("5600") && text.contains("9.5W")
+    let table = render(snap, Cli { dev: .Some("gpu") })
     assert table.contains("1 of 1 tasks")
-    assert render(snap, Map.new(), Cli { dev: .Some("npu") }).contains("2 of 2 tasks")
-    assert render(snap, Map.new(), Cli { user: .Some("ana"), dev: .Some("npu") }).contains("1 of 1 tasks")
-    assert render(snap, Map.new(), Cli { name: .Some("notepad") }).contains("1 of 1 tasks")
+    assert render(snap, Cli { dev: .Some("npu") }).contains("2 of 2 tasks")
+    assert render(snap, Cli { user: .Some("ana"), dev: .Some("npu") }).contains("1 of 1 tasks")
+    assert render(snap, Cli { name: .Some("notepad") }).contains("1 of 1 tasks")
+}
+
+/// Appends an SMBIOS structure; `|` separates its texts.
+fn add_part(mut b: Vec<u8>, kind: u8, size: u64, fields: Vec<(u64, u8)>, texts: str) {
+    let s = Vec.filled<u8>(size, 0)
+    s[0] = kind
+    s[1] = size.to_u8()
+    for f in fields { s[f.0] = f.1 }
+    b.append_move(move s)
+    for i in 0..texts.len() { b.push(if texts.byte(i) == '|' { 0 } else { texts.byte(i) }) }
+    b.push(0)
+    b.push(0)
+}
+
+fn set(mut b: Vec<u8>, at: u64, value: u64, size: u64) {
+    for i in 0..size { b[at + i] = ((value >> (8 * i)) & 0xff).to_u8() }
+}
+
+test "SMBIOS gives the board, processor and modules, and survives garbage" {
+    let b: Vec<u8> = []
+    add_part(mut b, 2, 8, [(4, 1), (5, 2)], "ACME|X1")
+    add_part(mut b, 4, 48, [(0x10, 1), (0x18, 0x41), (0x23, 8), (0x25, 16)], "Fast CPU ")
+    // 16 GiB, 5600 as it runs, 6000 as sold.
+    add_part(mut b, 17, 40, [(0x0d, 0x40), (0x10, 1), (0x12, 0x22), (0x15, 0x70), (0x16, 0x17), (0x17, 2), (0x20, 0xe0), (0x21, 0x15)], "A1|Maker")
+    // An empty slot, and one too big for the short size field.
+    add_part(mut b, 17, 40, [(0x10, 1)], "A2")
+    add_part(mut b, 17, 40, [(0x0c, 0xff), (0x0d, 0x7f), (0x1d, 0x80), (0x10, 1)], "A3")
+    let f = parse_smbios(b)
+    assert f.board == "ACME X1" && f.cpu == "Fast CPU"
+    assert f.sockets == 1 && f.cores == 8 && f.threads == 16
+    assert f.modules.len() == 2
+    let m = f.modules[0]
+    assert m.bytes == 16 * GIB && m.kind == "DDR5" && m.speed == 5600 && m.rated == 6000 && m.maker == "Maker"
+    assert f.modules[1].bytes == 32 * GIB
+    for cut in 0..b.len() { let _ = parse_smbios(b[0..cut]) }
+}
+
+test "Windows' process and counter records, cut anywhere" {
+    let b = Vec.filled<u8>(512 + 16, 0)
+    // The idle process, then `ab.exe`, whose name sits after both records.
+    set(mut b, 0, 256, 4)
+    set(mut b, 256 + 40, 30, 8)
+    set(mut b, 256 + 48, 12, 8)
+    set(mut b, 256 + 56, 12, 2)
+    set(mut b, 256 + 64, 0x1000 + 512, 8)
+    set(mut b, 256 + 80, 77, 8)
+    set(mut b, 256 + 144, 4096, 8)
+    let name = "ab.exe"
+    for i in 0..name.len() { b[512 + i * 2] = name.byte(i) }
+    let p = parse_processes(b, 0x1000)
+    assert p.len() == 1
+    assert p[0].pid == 77 && p[0].name == "ab" && p[0].ticks == 42 && p[0].ram == 4096
+    for cut in 0..b.len() { let _ = parse_processes(b[0..cut], 0x1000); let _ = parse_counters(b[0..cut], 0x1000, 99) }
+}
+
+test "PCIe links and driver dates" {
+    assert link_text(4, 8) == "gen 4 x8, 15.7 GB/s"
+    assert link_text(0, 8) == "" && link_text(9, 8) == "" && link_text(4, 0) == ""
+    assert file_date(0) == "1601-01-01"
+    assert file_date(116444736000000000) == "1970-01-01"
+    // The end of February in a leap year, and of a year.
+    assert file_date(133536384000000000) == "2024-02-29"
+    assert file_date(133800768000000000) == "2024-12-31"
+}
+
+test "NVIDIA cores by generation" {
+    assert nvidia_cores("NVIDIA GeForce RTX 5070 Laptop GPU", 12, 0, 36) == (4608, 144)
+    assert nvidia_cores("NVIDIA GeForce RTX 2080 Ti", 7, 5, 68) == (4352, 544)
+    assert nvidia_cores("NVIDIA GeForce GTX 1660", 7, 5, 22) == (1408, 0)
+    assert nvidia_cores("NVIDIA GeForce GTX 1080", 6, 1, 20) == (2560, 0)
 }

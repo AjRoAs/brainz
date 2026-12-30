@@ -1,0 +1,567 @@
+/// Direct Windows calls, printed as the tab-separated rows `parse_windows` reads.
+/// Every DLL but kernel32 is looked up at run time, so a missing one only leaves its data out.
+namespace brainz
+
+pub shareable extern service WinSys {
+    @target(os: "windows")
+    fn load_library(name: std.ffi.CStr, reserved: u64, flags: u32) -> u64 = "LoadLibraryExA";
+    @target(os: "windows")
+    fn proc_address(module: u64, name: u64) -> u64 = "GetProcAddress";
+    @target(os: "windows")
+    fn process_heap() -> u64 = "GetProcessHeap";
+    @target(os: "windows")
+    fn heap_alloc(heap: u64, flags: u32, size: std.ffi.CSize) -> u64 = "HeapAlloc";
+    @target(os: "windows")
+    fn heap_free(heap: u64, flags: u32, at: u64) -> i32 = "HeapFree";
+    @target(os: "windows")
+    fn copy_out(@ptr mut to: [u8], from: u64, size: std.ffi.CSize) -> u64 = "memcpy";
+    @target(os: "windows")
+    fn copy_in(to: u64, @ptr from: [u8], size: std.ffi.CSize) -> u64 = "memcpy";
+    /// Any function of up to seven integer or pointer arguments: 64-bit Windows passes each in a
+    /// 64-bit slot, and the caller cleans up the ones the function does not take.
+    @target(os: "windows")
+    @indirect fn invoke(fp: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> u64;
+}
+
+struct Win {
+    fns: Map<str, u64> = Map.new(),
+    /// The one scratch buffer calls write to; `room` replaces it.
+    block: u64 = 0,
+    /// Security id -> account name.
+    users: Map<str, str> = Map.new(),
+}
+
+fn Win.poke(at: u64, bytes: [u8]) needs { WinSys } { let _ = WinSys.copy_in(at, bytes, std.ffi.CSize.from_u64(bytes.len())) }
+
+fn Win.peek(at: u64, size: u64) -> Vec<u8> needs { WinSys } {
+    let out = Vec.filled<u8>(size, 0)
+    if size > 0 && at != 0 { let _ = WinSys.copy_out(mut out, at, std.ffi.CSize.from_u64(size)) }
+    out
+}
+
+/// A zeroed buffer of `size` bytes, starting with `bytes`. The previous one is gone.
+fn Win.room(mut w: Win, size: u64, bytes: [u8]) -> u64 needs { WinSys } {
+    let heap = WinSys.process_heap()
+    if w.block != 0 { let _ = WinSys.heap_free(heap, 0, w.block) }
+    w.block = WinSys.heap_alloc(heap, 8, std.ffi.CSize.from_u64(std.num.max(size, bytes.len()) + 8)) // zeroed
+    assert w.block != 0
+    Win.poke(w.block, bytes)
+    w.block
+}
+
+/// Calls `name` in the system DLL `lib`; `.None` if this Windows has no such function. All of them
+/// return 32 bits.
+fn Win.call(mut w: Win, lib: std.ffi.CStr, name: str, args: [u64]) -> Option<u64> needs { WinSys } {
+    let fp = w.fns.lookup(name) ?? 0
+    if !w.fns.contains(name) {
+        let module = WinSys.load_library(lib, 0, 0x800) // System32 only
+        if module != 0 {
+            let heap = WinSys.process_heap()
+            let text = WinSys.heap_alloc(heap, 8, std.ffi.CSize.from_u64(name.len() + 1))
+            if text != 0 {
+                Win.poke(text, name)
+                fp = WinSys.proc_address(module, text)
+                let _ = WinSys.heap_free(heap, 0, text)
+            }
+        }
+        w.fns.insert(name.clone(), fp)
+    }
+    if fp == 0 { return .None }
+    let a: [u64; 7] = [0; 7]
+    for i in 0..args.len() { a[i] = args[i] }
+    .Some(WinSys.invoke(fp, a[0], a[1], a[2], a[3], a[4], a[5], a[6]) & 0xffffffff)
+}
+
+fn le_bytes(values: [(u64, u64)]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for v in values { for i in 0..v.1 { out.push(((v.0 >> (8 * i)) & 0xff).to_u8()) } }
+    out
+}
+
+/// ASCII as NUL-terminated UTF-16.
+fn wide(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..text.len() { out.push(text.byte(i)); out.push(0) }
+    out.push(0)
+    out.push(0)
+    out
+}
+
+/// UTF-16 text at `at`, up to a NUL or `size` bytes.
+fn wide_text(b: [u8], at: u64, size: u64) -> str {
+    let units: Vec<u16> = []
+    let i = at
+    while i + 2 <= std.num.min(b.len(), at + size) {
+        let u = le(b, i, 2)
+        if u == 0 { break }
+        units.push(u.to_u16())
+        i += 2
+    }
+    std.utf16.utf16_to_utf8_lossy(units.view_of())
+}
+
+fn hex8(v: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = "0x"
+    for i in 0..8u64 {
+        let d = (v >> (28 - 4 * i)) & 0xf
+        out.push(digits[d..d + 1])
+    }
+    out
+}
+
+fn put_row(mut out: str, cells: Vec<str>) {
+    for i in 0..cells.len() {
+        if i > 0 { out.push("\t") }
+        out.push(clean(cells[i]).trim())
+    }
+    out.push("\n")
+}
+
+fn Win.registry(mut w: Win, key: str, value: str) -> str needs { WinSys } {
+    let head = le_bytes([(1024, 8)])
+    head.append_move(wide(key))
+    let name_at = head.len()
+    head.append_move(wide(value))
+    let data_at = head.len()
+    let at = w.room(data_at + 1024, head)
+    // HKEY_LOCAL_MACHINE, REG_SZ
+    let got = w.call(c"advapi32.dll", "RegGetValueW", [0xffffffff80000002, at + 8, at + name_at, 2, 0, at + data_at, at])
+    if got == .Some(0) { wide_text(Win.peek(at + data_at, 1024), 0, 1024) } else { "" }
+}
+
+/// A device manager property: `set` is the group's GUID, as the numbers it is made of.
+fn Win.node_info(mut w: Win, node: u64, set: [(u64, u64); 4], id: u64) -> Vec<u8> needs { WinSys } {
+    let head = le_bytes([(1024, 8)])
+    head.append_move(le_bytes(set))
+    head.append_move(le_bytes([(id, 4)]))
+    let at = w.room(1072, head)
+    if w.call(c"cfgmgr32.dll", "CM_Get_DevNode_PropertyW", [node, at + 8, at + 4, at + 40, at, 0]) != .Some(0) { return [] }
+    Win.peek(at + 40, std.num.min(le(Win.peek(at, 4), 0, 4), 1024))
+}
+
+/// `63:00.0`, as `lspci` writes it.
+fn pci_slot(bus: u64, device: u64, part: u64) -> str { "${hex8(bus)[8..10]}:${hex8(device)[8..10]}.$part" }
+
+/// Driver and PCIe link of each display adapter and NPU.
+fn Win.pci_rows(mut w: Win, mut out: str) needs { WinSys } {
+    let device = [(0xa45c254eu64, 4u64), (0xdf1c, 2), (0x4efd, 2), (0xe050a846d1672080, 8)]
+    let driver = [(0xa8b865ddu64, 4u64), (0x2e3d, 2), (0x4094, 2), (0xd6750ca793e597ad, 8)]
+    let link = [(0x3ab22e31u64, 4u64), (0x8264, 2), (0x4b4e, 2), (0x623ee3d8d2a8f59a, 8)]
+    for class in ["{4d36e968-e325-11ce-bfc1-08002be10318}", "{f01a9d53-3ff6-48d2-9f97-c8a7004be10c}"] {
+        let head = le_bytes([(0, 8)])
+        head.append_move(wide(class))
+        let present: u64 = 0x300 // of this class, and plugged in
+        let at = w.room(0, head)
+        if w.call(c"cfgmgr32.dll", "CM_Get_Device_ID_List_SizeW", [at, at + 8, present]) != .Some(0) { continue }
+        let units = le(Win.peek(at, 4), 0, 4)
+        let list_at = head.len()
+        at = w.room(list_at + units * 2, head)
+        if w.call(c"cfgmgr32.dll", "CM_Get_Device_ID_ListW", [at + 8, at + list_at, units, present]) != .Some(0) { continue }
+        let names = Win.peek(at + list_at, units * 2)
+        let i: u64 = 0
+        while i < names.len() {
+            let name = wide_text(names, i, names.len() - i)
+            if name.is_empty() { break }
+            i += (name.len() + 1) * 2 // device ids are ASCII
+            let head = le_bytes([(0, 8)])
+            head.append_move(wide(name))
+            let at = w.room(0, head)
+            if w.call(c"cfgmgr32.dll", "CM_Locate_DevNodeW", [at, at + 8, 0]) != .Some(0) { continue }
+            let node = le(Win.peek(at, 4), 0, 4)
+            let bus = w.node_info(node, device, 23)
+            if bus.is_empty() || !name.starts_with("PCI") { continue }
+            let place = le(w.node_info(node, device, 30), 0, 4)
+            let slot = pci_slot(le(bus, 0, 4), place >> 16, place & 0xffff)
+            let ids = name.split("\\")[1].split("&") // VEN_10DE&DEV_2D18&...
+            let maker = w.node_info(node, device, 13)
+            let version = w.node_info(node, driver, 3)
+            let date = le(w.node_info(node, driver, 2), 0, 8)
+            let rows: Vec<(str, str)> = [
+                ("Maker", wide_text(maker, 0, 1024)),
+                ("Driver", "${wide_text(version, 0, 1024)} (${file_date(date)})"),
+                ("PCI id", if ids.len() < 2 { "" } else { "${ids[0]} ${ids[1]}".replace("VEN_", "").replace("DEV_", "") }),
+                ("PCI slot", slot.clone()),
+                ("PCIe link", link_text(le(w.node_info(node, link, 9), 0, 4), le(w.node_info(node, link, 10), 0, 4))),
+                ("PCIe supported", link_text(le(w.node_info(node, link, 11), 0, 4), le(w.node_info(node, link, 12), 0, 4))),
+            ]
+            for r in rows { put_row(mut out, ["detail", slot.clone(), r.0.clone(), r.1.clone()]) }
+        }
+    }
+}
+
+/// The day of a Windows file time (100 ns since 1601), as `2026-10-05`.
+pub fn file_date(time: u64) -> str {
+    std.time.format_date(std.time.civil_from_days((time / 864000000000).to_i64() - 134774)) // days from 1601 to 1970
+}
+
+/// What does not change while brainz runs.
+fn Win.fixed_rows(mut w: Win) -> str needs { WinSys } {
+    let out = ""
+    let key = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"
+    let build = w.registry(key, "CurrentBuild")
+    let name = w.registry(key, "ProductName")
+    // Microsoft never renamed the value for Windows 11.
+    if (number(build) ?? 0) >= 22000 { name = name.replace("Windows 10", "Windows 11") }
+    put_row(mut out, ["os", "$name (10.0.$build)"])
+    let size = w.call(c"kernel32.dll", "GetSystemFirmwareTable", [0x52534d42, 0, 0, 0]) ?? 0 // "RSMB"
+    if size > 8 {
+        let at = w.room(size, [])
+        let _ = w.call(c"kernel32.dll", "GetSystemFirmwareTable", [0x52534d42, 0, at, size])
+        let b = parse_smbios(Win.peek(at + 8, size - 8))
+        put_row(mut out, ["board", b.board.clone()])
+        put_row(mut out, ["cpu", b.cpu.clone(), "${b.sockets}", "${b.cores}", "${b.threads}"])
+        for m in b.modules {
+            put_row(mut out, ["dimm", m.slot.clone(), m.kind.clone(), "${m.bytes}", "${m.speed}", "${m.rated}", m.maker.clone(), m.part.clone(), "${m.bits}"])
+        }
+    }
+    w.pci_rows(mut out)
+    out
+}
+
+struct Process { pid: u64, name: str, born: u64, ticks: u64, ram: u64 }
+
+/// Reads `SYSTEM_PROCESS_INFORMATION` records that were written at address `base`.
+pub fn parse_processes(b: [u8], base: u64) -> Vec<Process> {
+    let out: Vec<Process> = []
+    let at: u64 = 0
+    while at + 256 <= b.len() {
+        let pid = le(b, at + 80, 8)
+        let name_at = le(b, at + 64, 8)
+        let name = if name_at >= base { wide_text(b, name_at - base, le(b, at + 56, 2)) } else { "" }
+        // Pid 0 is idle time, not work.
+        if pid != 0 {
+            out.push(Process {
+                pid, name: if name.ends_with(".exe") { name[0..name.len() - 4].clone() } else { name },
+                born: le(b, at + 32, 8), ticks: le(b, at + 40, 8) + le(b, at + 48, 8), ram: le(b, at + 144, 8),
+            })
+        }
+        let next = le(b, at, 4)
+        if next == 0 { break }
+        at += next
+    }
+    out
+}
+
+/// Who owns each process, as far as this user may know.
+fn Win.owners(mut w: Win) -> Map<u64, str> needs { WinSys } {
+    let out: Map<u64, str> = Map.new()
+    let at = w.room(16, [])
+    if (w.call(c"wtsapi32.dll", "WTSEnumerateProcessesW", [0, 0, 1, at, at + 8]) ?? 0) == 0 { return out }
+    let head = Win.peek(at, 16)
+    let list = le(head, 0, 8)
+    let rows = Win.peek(list, le(head, 8, 4) * 24)
+    for i in 0..rows.len() / 24 {
+        let sid = le(rows, i * 24 + 16, 8)
+        if sid == 0 { continue }
+        let size = 8 + 4 * Win.peek(sid + 1, 1)[0].to_u64()
+        let id = std.enc.hex_str(Win.peek(sid, size))
+        if !w.users.contains(id) {
+            let names = w.room(2064, le_bytes([(512, 4), (512, 4)]))
+            let found = w.call(c"advapi32.dll", "LookupAccountSidW", [0, sid, names + 16, names, names + 1040, names + 4, names + 8]) ?? 0
+            w.users.insert(id.clone(), if found == 0 { "" } else { wide_text(Win.peek(names + 16, 1024), 0, 1024) })
+        }
+        out.insert(le(rows, i * 24 + 4, 4), w.users.lookup(id) ?? "")
+    }
+    let _ = w.call(c"wtsapi32.dll", "WTSFreeMemory", [list])
+    out
+}
+
+/// `NtQuerySystemInformation` output and the address it was written at.
+fn Win.system_info(mut w: Win, class: u64) -> (Vec<u8>, u64) needs { WinSys } {
+    let size: u64 = 1048576
+    while size <= 134217728 {
+        let at = w.room(size + 8, [])
+        let status = w.call(c"ntdll.dll", "NtQuerySystemInformation", [class, at, size, at + size]) ?? 1
+        if status == 0 { return (Win.peek(at, std.num.min(le(Win.peek(at + size, 4), 0, 4), size)), at) }
+        if status != 0xc0000004 { break } // anything but "buffer too small"
+        size *= 2
+    }
+    ([], 0)
+}
+
+/// Memory, cores and processes. Needs no driver, so it is quick from the first call.
+fn Win.host_rows(mut w: Win, mut s: Sampler, mut out: str) needs { WinSys } {
+    let elapsed = sat_sub(s.now_ns, s.prev_ns)
+    let at = w.room(64, le_bytes([(64, 4)]))
+    let _ = w.call(c"kernel32.dll", "GlobalMemoryStatusEx", [at])
+    let mem = Win.peek(at, 64)
+    put_row(mut out, ["ram", "${le(mem, 8, 8)}", "${le(mem, 16, 8)}"])
+    let files = w.system_info(18).0 // page files, in 4 KiB pages
+    let f: u64 = 0
+    while f + 16 <= files.len() {
+        put_row(mut out, ["swap", "${le(files, f + 4, 4) * 4096}", "${le(files, f + 8, 4) * 4096}"])
+        let next = le(files, f, 4)
+        if next == 0 { break }
+        f += next
+    }
+
+    let busy_sum: u64 = 0
+    let whole_sum: u64 = 0
+    for group in 0..std.num.min(w.call(c"kernel32.dll", "GetActiveProcessorGroupCount", []) ?? 1, 64) {
+        let at = w.room(3088, le_bytes([(group, 8)]))
+        if w.call(c"ntdll.dll", "NtQuerySystemInformationEx", [8, at, 2, at + 16, 3072, at + 8]) != .Some(0) { continue }
+        let b = Win.peek(at + 16, std.num.min(le(Win.peek(at + 8, 4), 0, 4), 3072))
+        for i in 0..b.len() / 48 {
+            // Kernel time includes idle time.
+            let whole = le(b, i * 48 + 8, 8) + le(b, i * 48 + 16, 8)
+            let busy = sat_sub(whole, le(b, i * 48, 8))
+            let passed = s.delta("core $group,$i total", whole) ?? 0
+            let worked = s.delta("core $group,$i busy", busy)
+            busy_sum += worked ?? 0
+            whole_sum += passed
+            put_row(mut out, ["core", "$group,$i", if passed > 0 { "${ratio(worked ?? 0, passed) / 100}" } else { "-" }])
+        }
+    }
+    if whole_sum > 0 { put_row(mut out, ["core", "_Total", "${ratio(busy_sum, whole_sum) / 100}"]) }
+
+    let owners = w.owners()
+    let raw = w.system_info(5)
+    for p in parse_processes(raw.0, raw.1) {
+        let cpu = match s.delta("task ${p.pid} ${p.born}", p.ticks) {
+            .Some(d) if elapsed > 0 => "${d * 10000 / elapsed}", // 100 ns ticks; 100 is one core
+            _ => "-",
+        }
+        put_row(mut out, ["task", "${p.pid}", p.name.clone(), cpu, "${p.ram}", owners.lookup(p.pid) ?? ""])
+    }
+}
+
+/// Graphics and compute adapters, from the graphics kernel.
+fn Win.adapter_rows(mut w: Win, mut out: str) needs { WinSys } {
+    let at = w.room(1024, le_bytes([(1, 8), (32, 8)])) // with compute-only ones, which NPUs are
+    Win.poke(at + 16, le_bytes([(at + 64, 8)]))
+    let count_at = at + 8
+    if w.call(c"gdi32.dll", "D3DKMTEnumAdapters3", [at]) != .Some(0) {
+        // Before Windows 10 2004: no NPUs either.
+        Win.poke(at, le_bytes([(32, 8), (at + 64, 8)]))
+        count_at = at
+        if w.call(c"gdi32.dll", "D3DKMTEnumAdapters2", [at]) != .Some(0) { return }
+    }
+    let count = std.num.min(le(Win.peek(count_at, 4), 0, 4), 32)
+    let list = Win.peek(at + 64, count * 20)
+    for i in 0..count {
+        let handle = le(list, i * 20, 4)
+        let kind = le(w.adapter_info(handle, 15, 4), 0, 4)
+        if (kind & 5) == 1 { // renders, and not in software
+            let npu = (kind & 0x800) != 0 // compute only
+            let name = wide_text(w.adapter_info(handle, 8, 2080), 0, 520)
+            if name.is_empty() && npu {
+                // shortcut: names every nameless NPU after the first one, match by PCI id if two differ.
+                name = w.registry("SYSTEM\\CurrentControlSet\\Control\\Class\\{f01a9d53-3ff6-48d2-9f97-c8a7004be10c}\\0000", "DriverDesc")
+            }
+            let mem = w.adapter_info(handle, 3, 24)
+            let own = le(mem, 0, 8)
+            // Windows marks which is which only when there are two. Alone, an integrated chip gives
+            // itself away by its token amount of memory.
+            // shortcut: a lone integrated GPU given 512 MiB or more in the BIOS shows as dedicated, ask OpenCL if it matters.
+            let integrated = (kind & 0x20) != 0 || ((kind & 0x10) == 0 && own < 536870912)
+            let clock = w.adapter_info(handle, 61, 56)
+            let place = w.adapter_info(handle, 6, 12)
+            let perf = w.adapter_info(handle, 62, 64)
+            put_row(mut out, [
+                "adapter", "${hex8(le(list, i * 20 + 8, 4))}_${hex8(le(list, i * 20 + 4, 4))}", name,
+                "$own", "${le(mem, 16, 8)}", if npu { "NPU" } else { "GPU" }, if integrated { "integrated" } else { "discrete" },
+                // Tenths of a degree and hertz; drivers leave what they do not know at 0.
+                "${le(perf, 56, 4) / 10}", // An NPU's is a constant 1 GHz, whatever it does.
+                if npu { "0" } else { "${le(clock, 8, 8) / 1000000}" }, "${le(perf, 8, 8) / 1000000}", "${le(perf, 48, 4)}",
+                pci_slot(le(place, 0, 4), le(place, 4, 4), le(place, 8, 4)),
+            ])
+        }
+        let at = w.room(8, le_bytes([(handle, 4)]))
+        let _ = w.call(c"gdi32.dll", "D3DKMTCloseAdapter", [at])
+    }
+}
+
+/// `D3DKMTQueryAdapterInfo`; zeros if the driver has no answer.
+fn Win.adapter_info(mut w: Win, handle: u64, what: u64, size: u64) -> Vec<u8> needs { WinSys } {
+    let at = w.room(24 + size, le_bytes([(handle, 4), (what, 4), (0, 8), (size, 8)]))
+    Win.poke(at + 8, le_bytes([(at + 24, 8)]))
+    if w.call(c"gdi32.dll", "D3DKMTQueryAdapterInfo", [at]) == .Some(0) { Win.peek(at + 24, size) } else { Vec.filled<u8>(size, 0) }
+}
+
+/// Performance counters: what each prints as, and its handle.
+struct Counters { query: u64 = 0, list: Vec<(str, u64)> = [] }
+
+fn Counters.add(mut c: Counters, mut w: Win, what: str, path: str) needs { WinSys } {
+    if c.query == 0 {
+        let at = w.room(8, [])
+        if w.call(c"pdh.dll", "PdhOpenQueryW", [0, 0, at]) != .Some(0) { return }
+        c.query = le(Win.peek(at, 8), 0, 8)
+    }
+    let head = le_bytes([(0, 8)])
+    head.append_move(wide(path))
+    let at = w.room(0, head)
+    if w.call(c"pdh.dll", "PdhAddEnglishCounterW", [c.query, at + 8, 0, at]) == .Some(0) {
+        c.list.push((what.clone(), le(Win.peek(at, 8), 0, 8)))
+    }
+}
+
+fn Counters.collect(c: Counters, mut w: Win) needs { WinSys } {
+    if c.query != 0 { let _ = w.call(c"pdh.dll", "PdhCollectQueryData", [c.query]) }
+}
+
+/// Reads `PDH_FMT_COUNTERVALUE_ITEM_W` records, written at address `base`, that hold a value.
+pub fn parse_counters(b: [u8], base: u64, count: u64) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    for i in 0..std.num.min(count, b.len() / 24) {
+        let name_at = le(b, i * 24, 8)
+        let v = le(b, i * 24 + 16, 8)
+        // Status 0 and 1 are good; a new instance has no rate yet. The top bit is a minus sign.
+        if le(b, i * 24 + 8, 4) > 1 || name_at < base || (v >> 63) != 0 { continue }
+        out.push((wide_text(b, name_at - base, 1024), v))
+    }
+    out
+}
+
+fn Counters.rows(c: Counters, mut w: Win, mut out: str) needs { WinSys } {
+    c.collect(mut w)
+    let speed: u64 = 0
+    for counter in c.list {
+        let at = w.room(8, [])
+        let format: u64 = 0x8400 // whole numbers, not capped at 100
+        if w.call(c"pdh.dll", "PdhGetFormattedCounterArrayW", [counter.1, format, at, at + 4, 0]) != .Some(0x800007d2) { continue }
+        // With room for instances born between the two calls.
+        let size = le(Win.peek(at, 4), 0, 4) * 5 / 4
+        at = w.room(8 + size, le_bytes([(size, 4)]))
+        if w.call(c"pdh.dll", "PdhGetFormattedCounterArrayW", [counter.1, format, at, at + 4, at + 8]) != .Some(0) { continue }
+        let count = le(Win.peek(at + 4, 4), 0, 4)
+        for item in parse_counters(Win.peek(at + 8, size), at + 8, count) {
+            match counter.0 {
+                "gpumem shared" => put_row(mut out, ["gpumem", item.0.clone(), "0", "${item.1}"]),
+                "procmem shared" => put_row(mut out, ["procmem", item.0.clone(), "0", "${item.1}"]),
+                "speed" => speed = item.1,
+                "mhz" => put_row(mut out, ["mhz", "${item.1 * (if speed == 0 { 100 } else { speed }) / 100}"]),
+                _ => put_row(mut out, [counter.0.clone(), item.0.clone(), "${item.1}"]),
+            }
+        }
+    }
+}
+
+/// Opens every counter. The first one loads all of Windows' counter providers: over a second.
+fn Counters.open(mut c: Counters, mut w: Win) needs { WinSys } {
+    c.add(mut w, "engine", "\\GPU Engine(*)\\Utilization Percentage")
+    c.add(mut w, "gpumem", "\\GPU Adapter Memory(*)\\Dedicated Usage")
+    c.add(mut w, "gpumem shared", "\\GPU Adapter Memory(*)\\Shared Usage")
+    c.add(mut w, "procmem", "\\GPU Process Memory(*)\\Dedicated Usage")
+    c.add(mut w, "procmem shared", "\\GPU Process Memory(*)\\Shared Usage")
+    c.add(mut w, "speed", "\\Processor Information(_Total)\\% Processor Performance")
+    c.add(mut w, "mhz", "\\Processor Information(_Total)\\Processor Frequency")
+    c.add(mut w, "rail", "\\Energy Meter(*)\\Power")
+    c.add(mut w, "zone", "\\Thermal Zone Information(*)\\High Precision Temperature")
+    c.collect(mut w)
+}
+
+/// Shaders per NVIDIA multiprocessor, which OpenCL does not report, by CUDA compute capability.
+fn shaders_per_unit(major: u64, minor: u64) -> u64 {
+    match major { 0 | 1 => 0, 2 => 32, 3 => 192, 6 => if minor == 0 { 64 } else { 128 }, 7 => 64, _ => 128 }
+}
+
+/// Tensor cores per NVIDIA multiprocessor, which no API reports either.
+fn tensors_per_unit(name: str, major: u64) -> u64 {
+    if major >= 8 { return 4 }
+    // Capability 7 also covers GTX 16, T400 to T1200 and MX450, which have none.
+    for with in ["RTX", "V100", "GV100", "TITAN V", "Tesla T4"] { if major == 7 && name.contains(with) { return 8 } }
+    0
+}
+
+/// Shaders and tensor cores of an NVIDIA GPU with `units` multiprocessors.
+pub fn nvidia_cores(name: str, major: u64, minor: u64, units: u64) -> (u64, u64) {
+    (units * shaders_per_unit(major, minor), units * tensors_per_unit(name, major))
+}
+
+fn Win.cl_info(mut w: Win, call: str, id: u64, what: u64) -> Vec<u8> needs { WinSys } {
+    let at = w.room(65544, [])
+    if w.call(c"OpenCL.dll", call, [id, what, 65536, at + 8, at]) != .Some(0) { return [] }
+    Win.peek(at + 8, std.num.min(le(Win.peek(at, 8), 0, 8), 65536))
+}
+
+fn Win.cl_num(mut w: Win, device: u64, what: u64) -> u64 needs { WinSys } { le(w.cl_info("clGetDeviceInfo", device, what), 0, 4) }
+
+fn Win.cl_text(mut w: Win, device: u64, what: u64) -> str needs { WinSys } { ascii(w.cl_info("clGetDeviceInfo", device, what)) }
+
+fn ascii(b: [u8]) -> str { clean(std.text.from_utf8_lossy(b)).trim().clone() }
+
+fn size_text(bytes: u64) -> str {
+    if bytes == 0 { "" } else if bytes < 1048576 { "${bytes / 1024} KiB" } else if bytes < 1073741824 { "${bytes / 1048576} MiB" } else { "${gib(bytes)} GiB" }
+}
+
+/// Memory bus of NVIDIA GPUs, which only their own library knows.
+fn Win.nvml_rows(mut w: Win, mut out: str) needs { WinSys } {
+    if w.call(c"nvml.dll", "nvmlInit_v2", []) != .Some(0) { return }
+    let at = w.room(256, [])
+    let _ = w.call(c"nvml.dll", "nvmlDeviceGetCount_v2", [at])
+    for i in 0..std.num.min(le(Win.peek(at, 4), 0, 4), 16) {
+        let at = w.room(256, [])
+        if w.call(c"nvml.dll", "nvmlDeviceGetHandleByIndex_v2", [i, at]) != .Some(0) { continue }
+        let gpu = le(Win.peek(at, 8), 0, 8)
+        let _ = w.call(c"nvml.dll", "nvmlDeviceGetMemoryBusWidth", [gpu, at + 8])
+        let _ = w.call(c"nvml.dll", "nvmlDeviceGetMaxClockInfo", [gpu, 2, at + 12]) // of its memory
+        if w.call(c"nvml.dll", "nvmlDeviceGetPciInfo_v3", [gpu, at + 16]) != .Some(0) { continue }
+        let b = Win.peek(at, 48)
+        let bits = le(b, 8, 4)
+        if bits == 0 { continue }
+        let slot = pci_slot(le(b, 36, 4), le(b, 40, 4), 0)
+        put_row(mut out, ["detail", slot.clone(), "Memory bus", "$bits bit"])
+        // Two transfers per cycle of the clock NVIDIA reports.
+        put_row(mut out, ["detail", slot, "Memory bandwidth", "${le(b, 12, 4) * 2 * bits / 8000} GB/s"])
+    }
+}
+
+/// What GPUs compute with, from OpenCL. That loads every GPU driver, which takes seconds and a lot
+/// of memory, so brainz runs itself once with `--compute-rows` for it.
+fn compute_rows() -> str needs { WinSys } {
+    let out = ""
+    if !(std.os.target() is .Windows) { return out }
+    let w = Win {}
+    w.nvml_rows(mut out)
+    let at = w.room(136, [])
+    if w.call(c"OpenCL.dll", "clGetPlatformIDs", [16, at + 8, at]) != .Some(0) { return out }
+    let platforms = Win.peek(at, 136)
+    for p in 0..std.num.min(le(platforms, 0, 4), 16) {
+        let platform = le(platforms, 8 + p * 8, 8)
+        // Microsoft's layer over Direct3D repeats every GPU with made-up figures.
+        if ascii(w.cl_info("clGetPlatformInfo", platform, 0x902)).contains("OpenCLOn12") { continue }
+        let at = w.room(136, [])
+        if w.call(c"OpenCL.dll", "clGetDeviceIDs", [platform, 4, 16, at + 8, at]) != .Some(0) { continue } // GPUs only
+        let devices = Win.peek(at, 136)
+        for d in 0..std.num.min(le(devices, 0, 4), 16) {
+            let id = le(devices, 8 + d * 8, 8)
+            let name = w.cl_text(id, 0x102b)
+            let extensions = w.cl_text(id, 0x1030)
+            let units = w.cl_num(id, 0x1002)
+            let half = extensions.contains("cl_khr_fp16")
+            let shaders: u64 = 0
+            let tensors: u64 = 0
+            match w.cl_num(id, 0x1001) {
+                0x10de => {
+                    let major = w.cl_num(id, 0x4000)
+                    let cores = nvidia_cores(name, major, w.cl_num(id, 0x4001), units)
+                    shaders = cores.0
+                    tensors = cores.1
+                    half = half || major >= 6 // the driver only offers it to CUDA
+                },
+                0x1002 => {
+                    name = w.cl_text(id, 0x4038) // the other one is a chip code
+                    shaders = units * w.cl_num(id, 0x4040) * w.cl_num(id, 0x4041)
+                    units = shaders / 64 // newer drivers count pairs
+                },
+                _ => {}, // shortcut: no shader count for Intel and others, add their lanes per unit when one is at hand.
+            }
+            if w.cl_num(id, 0x106c) == 1 {
+                let luid = w.cl_info("clGetDeviceInfo", id, 0x106d)
+                name = "${hex8(le(luid, 4, 4))}_${hex8(le(luid, 0, 4))}"
+            }
+            let types = "f32${if half { " f16" } else { "" }}${if extensions.contains("cl_khr_fp64") { " f64" } else { "" }}"
+            put_row(mut out, ["compute", name.clone(), "$units", "$shaders", "$tensors", "${w.cl_num(id, 0x100c)}", types])
+            let details = [
+                ("Chip", if w.cl_num(id, 0x1001) == 0x1002 { w.cl_text(id, 0x102b) } else { "" }),
+                ("Compute cache", size_text(le(w.cl_info("clGetDeviceInfo", id, 0x101e), 0, 8))),
+                ("Memory per group", size_text(le(w.cl_info("clGetDeviceInfo", id, 0x1023), 0, 8))),
+                ("Largest buffer", size_text(le(w.cl_info("clGetDeviceInfo", id, 0x1010), 0, 8))),
+                ("OpenCL", w.cl_text(id, 0x102f).replace("OpenCL ", "")),
+            ]
+            for r in details { put_row(mut out, ["detail", name.clone(), r.0.clone(), r.1.clone()]) }
+        }
+    }
+    out
+}

@@ -1,16 +1,16 @@
 /// Command line and table rendering.
 namespace brainz
 
-const HISTORY: u64 = 60
-
-@derive(cli.Value, Copy)
+@derive(cli.Value, Copy, Eq)
 pub enum Sort { Cpu, Mem, Gpu }
 
 @derive(cli.Command)
-@cli.Command(name: "brainz", about: "Hardware, CPU, memory, GPU, NPU and tasks in one view (Linux, Windows)", version: "0.2.0")
+@cli.Command(name: "brainz", about: "Hardware, CPU, memory, GPU, NPU and tasks in one view (Linux, Windows)", version: "0.7.0")
 pub struct Cli {
-    @cli.Command(short: "l", long: "loop", value_name: "SEC", help: "refresh every SEC seconds, with history; Ctrl-C quits")
+    @cli.Command(short: "l", long: "loop", value_name: "SEC", help: "pause SEC seconds between readings (default 1)")
     pub every: Option<u64> = .None,
+    @cli.Command(help: "print one reading and exit, as when the output is not a terminal")
+    pub once: bool = false,
     @cli.Command(short: "n", value_name: "TEXT", help: "only tasks whose name contains TEXT")
     pub name: Option<str> = .None,
     @cli.Command(short: "u", value_name: "USER", help: "only tasks of USER")
@@ -21,7 +21,7 @@ pub struct Cli {
     pub dev: Option<str> = .None,
     @cli.Command(short: "s", value_name: "KEY", help: "sort tasks by cpu (default), mem or gpu")
     pub sort: Option<Sort> = .None,
-    @cli.Command(short: "t", value_name: "N", help: "show N tasks (default 15, 0 for all)")
+    @cli.Command(short: "t", value_name: "N", help: "show at most N tasks (0 for all; default all live, 15 with --once)")
     pub top: Option<u64> = .None,
 }
 
@@ -98,47 +98,176 @@ fn render_host(h: Host) -> str {
     out
 }
 
-/// `history` holds one entry per device id, or nothing for a single shot.
-pub fn render(snap: Snapshot, history: Map<str, Vec<Option<u64>>>, opts: Cli) -> str {
-    let out = render_host(snap.host)
+/// Device id -> the name shown for it, such as `GPU0`.
+pub fn label_devices(devices: Vec<Device>) -> Map<str, str> {
     let labels: Map<str, str> = Map.new()
     let counts: Map<str, u64> = Map.new()
+    for d in devices {
+        let n = counts.lookup(d.kind) ?? 0
+        counts.insert(d.kind.clone(), n + 1)
+        labels.insert(d.id.clone(), "${d.kind}$n")
+    }
+    labels
+}
+
+/// The tasks that pass the filters, busiest first.
+pub fn pick_tasks(snap: Snapshot, labels: Map<str, str>, opts: Cli, by: Sort) -> Vec<Task> {
+    let picked: Vec<Task> = []
+    for t in snap.tasks {
+        if opts.keeps(t, labels.lookup(t.dev) ?? "") { picked.push(t.clone()) }
+    }
+    picked.sort_by_key { t =>
+        let key = match by { .Cpu => t.cpu ?? 0, .Mem => t.ram, .Gpu => t.mem }
+        (std.u64.MAX - key, std.u64.MAX - t.ram)
+    }
+    picked
+}
+
+fn plus(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    if a is .None { b } else { .Some((a ?? 0) + (b ?? 0)) }
+}
+
+/// The memory a device mainly works from.
+fn mem_text(d: Device) -> str {
+    let used = if d.integrated { plus(d.mem_used, d.shared_used) } else { d.mem_used }
+    let total = if d.integrated { plus(d.mem_total, d.shared_total) } else { d.mem_total }
+    if total is .Some(t) { "${gib_or_dash(used)}/${gib(t)}" } else { gib_or_dash(used) }
+}
+
+fn gib_or_dash(bytes: Option<u64>) -> str { match bytes { .Some(b) => gib(b), .None => "-" } }
+
+fn power_text(d: Device) -> str {
+    match d.cap_watts {
+        .Some(cap) => "${show(d.watts, "")}/${cap}W",
+        .None => show(d.watts, "W"),
+    }
+}
+
+/// A table that both the live view and the plain text draw. A width of 0 takes the room left.
+/// The first column and that one hold names; the rest is aligned to the right.
+struct Table { title: str, heads: Vec<(str, u64)>, rows: Vec<Vec<str>> = [] }
+
+fn memory_table(snap: Snapshot, labels: Map<str, str>) -> Table {
+    let out = Table { title: "memory by device", heads: [("DEV", 5), ("NAME", 0), ("MEMORY", 9), ("USED GiB", 8), ("TOTAL", 6), ("FREE", 6), ("CLOCK", 8)] }
+    let idle = sat_sub(snap.host.ram_total, snap.host.ram_used)
+    for d in snap.devices {
+        let kinds = [("dedicated", d.mem_used, d.mem_total), (if d.kind == "CPU" { "system" } else { "shared" }, d.shared_used, d.shared_total)]
+        for i in 0..2 {
+            let m = kinds[i]
+            if (m.1 is .None) && (m.2 is .None) { continue }
+            let free: Option<u64> = .None
+            if m.1 is .Some(u) { if m.2 is .Some(t) {
+                // Shared memory is a limit, not a reserve: other programs may have taken it.
+                free = .Some(if i == 0 { sat_sub(t, u) } else { std.num.min(sat_sub(t, u), idle) })
+            } }
+            // The clock is that of the memory it mainly uses.
+            let clock = if d.integrated == (i == 1) { show(d.mem_mhz, "MHz") } else { "-" }
+            out.rows.push([labels.lookup(d.id) ?? "", or_dash(d.name), m.0.clone(), gib_or_dash(m.1), gib_or_dash(m.2), gib_or_dash(free), clock])
+        }
+    }
+    out
+}
+
+fn module_table(h: Host) -> Table {
+    let out = Table { title: "RAM modules", heads: [("SLOT", 0), ("TYPE", 7), ("GiB", 6), ("MT/s", 6), ("RATED", 6), ("MAKER", 10), ("PART", 20)] }
+    for m in h.modules {
+        out.rows.push([or_dash(m.slot), or_dash(m.kind), gib(m.bytes), "${m.speed}", "${m.rated}", or_dash(m.maker), or_dash(m.part)])
+    }
+    out
+}
+
+fn compute_table(snap: Snapshot, labels: Map<str, str>) -> Table {
+    let out = Table { title: "compute", heads: [("DEV", 5), ("NAME", 0), ("UNITS", 5), ("SHADERS", 7), ("TENSOR", 6), ("RATED", 7), ("F32 TFLOPS", 10), ("FORMATS", 11)] }
+    for d in snap.devices {
+        if d.kind == "CPU" { continue }
+        // Every shader multiplies and adds once per cycle.
+        let tenths = (d.shaders ?? 0) * 2 * (d.peak_mhz ?? 0) / 100000
+        out.rows.push([
+            labels.lookup(d.id) ?? "", or_dash(d.name), show(d.units, ""), show(d.shaders, ""), show(d.tensors, ""),
+            show(d.peak_mhz, "MHz"), if tenths == 0 { "-" } else { "${tenths / 10}.${tenths % 10}" }, or_dash(d.types),
+        ])
+    }
+    out
+}
+
+/// Everything known about one device, as label and value.
+fn detail_rows(d: Device, h: Host) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [
+        ("Memory", "${mem_text(d)} GiB ${if d.integrated { "shared" } else { "dedicated" }}"),
+        ("Temperature", show(d.temp_c, "C")),
+        ("Power", power_text(d)),
+        ("Clock", show(d.mhz, "MHz")),
+        ("Memory clock", show(d.mem_mhz, "MHz")),
+    ]
+    for r in d.details { out.push(r.clone()) }
+    if d.integrated {
+        let bits: u64 = 0
+        let rate: u64 = 0 // MB/s
+        for m in h.modules { bits += m.bits; rate += m.speed * m.bits / 8 }
+        if rate > 0 {
+            out.push(("Memory bus", "$bits bit (system RAM)"))
+            out.push(("Memory bandwidth", "${tenths_of(rate)} GB/s (system RAM)"))
+        }
+    }
+    out
+}
+
+fn power_table(snap: Snapshot, labels: Map<str, str>) -> Table {
+    let out = Table { title: "heat and power", heads: [("DEV", 5), ("NAME", 0), ("TEMP", 5), ("POWER", 10), ("FAN", 8)] }
+    for d in snap.devices {
+        out.rows.push([labels.lookup(d.id) ?? "", or_dash(d.name), show(d.temp_c, "C"), power_text(d), or_dash(d.fan)])
+    }
+    out
+}
+
+fn rail_table(h: Host) -> Table {
+    let out = Table { title: "power meters", heads: [("METER", 0), ("POWER", 8)] }
+    for r in h.rails { out.rows.push([r.0.clone(), "${r.1 / 1000}.${r.1 % 1000 / 100}W"]) }
+    out
+}
+
+fn zone_table(h: Host) -> Table {
+    let out = Table { title: "temperature sensors", heads: [("SENSOR", 0), ("TEMP", 5)] }
+    for z in h.zones { out.rows.push([z.0.clone(), "${z.1}C"]) }
+    out
+}
+
+fn put_table(mut out: str, t: Table) {
+    if t.rows.is_empty() { return }
+    out.push("\n")
+    let rows: Vec<Vec<str>> = [[]]
+    for h in t.heads { rows[0].push(h.0.clone()) }
+    for r in t.rows { rows.push(r.clone()) }
+    for r in rows {
+        let line = ""
+        for i in 0..r.len() { cell(mut line, r[i], if t.heads[i].1 == 0 { 38 } else { t.heads[i].1 }) }
+        out.push("${line.trim_end()}\n")
+    }
+}
+
+/// One reading as plain text.
+pub fn render(snap: Snapshot, opts: Cli) -> str {
+    let out = render_host(snap.host)
+    let labels = label_devices(snap.devices)
     for h in [("DEV", 5u64), ("NAME", 38), ("UTIL", 17), ("MEM GiB", 13), ("TEMP", 5), ("POWER", 10), ("CLOCK", 8)] {
         cell(mut out, h.0, h.1)
     }
     out.push("FAN\n")
     for d in snap.devices {
-        let n = counts.lookup(d.kind) ?? 0
-        counts.insert(d.kind.clone(), n + 1)
-        let label = "${d.kind}$n"
-        labels.insert(d.id.clone(), label.clone())
-        cell(mut out, label, 5)
+        cell(mut out, labels.lookup(d.id) ?? "", 5)
         cell(mut out, or_dash(d.name), 38)
         cell(mut out, bar(d.util), 17)
-        cell(mut out, match (d.mem_used, d.mem_total) {
-            (.Some(u), .Some(t)) => "${gib(u)}/${gib(t)}",
-            (.Some(u), .None) => gib(u),
-            _ => "-",
-        }, 13)
+        cell(mut out, mem_text(d), 13)
         cell(mut out, show(d.temp_c, "C"), 5)
-        cell(mut out, match d.cap_watts {
-            .Some(cap) => "${show(d.watts, "")}/${cap}W",
-            .None => show(d.watts, "W"),
-        }, 10)
+        cell(mut out, power_text(d), 10)
         cell(mut out, show(d.mhz, "MHz"), 8)
         out.push("${or_dash(d.fan)}\n")
-        if history.lookup(d.id) is .Some(h) { out.push("      ${spark(h)}\n") }
     }
 
-    let picked: Vec<Task> = []
-    for t in snap.tasks {
-        if opts.keeps(t, labels.lookup(t.dev) ?? "") { picked.push(t.clone()) }
-    }
-    let by = opts.sort ?? .Cpu
-    picked.sort_by_key { t =>
-        let key = match by { .Cpu => t.cpu ?? 0, .Mem => t.ram, .Gpu => t.mem }
-        (std.u64.MAX - key, std.u64.MAX - t.ram)
-    }
+    let tables = [memory_table(snap, labels), module_table(snap.host), compute_table(snap, labels), rail_table(snap.host), zone_table(snap.host)]
+    for t in tables { put_table(mut out, t) }
+
+    let picked = pick_tasks(snap, labels, opts, opts.sort ?? .Cpu)
     let top = opts.top ?? 15
     let shown = if top == 0 { picked.len() } else { std.num.min(picked.len(), top) }
     out.push("\n")
@@ -162,47 +291,37 @@ pub fn render(snap: Snapshot, history: Map<str, Vec<Option<u64>>>, opts: Cli) ->
     out
 }
 
-fn run(opts: Cli) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
-    let s = Sampler.new()
-    let history: Map<str, Vec<Option<u64>>> = Map.new()
-    // Windows computes its own rates, and each reading there takes seconds.
-    if !(std.os.target() is .Windows) {
-        let _ = s.sample()
-        std.time.sleep(std.time.millis(500))
+/// Plain tables: one, or with `--loop` one after another.
+fn print(opts: Cli, pause: std.time.Duration) needs { WinSys, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let wrote: Result<(), std.sys.IoError> = .Ok(())
+    watch(pause, false) { move snap =>
+        wrote = try std.sys.Stdio.write_out(render(snap, opts))
+        wrote.is_ok() && !opts.once && opts.every is .Some(_)
     }
-    let .Some(secs) = opts.every else {
-        std.sys.Stdio.write_out(render(s.sample(), history, opts))?
-        return
-    }
-    while true {
-        let snap = s.sample()
-        for d in snap.devices {
-            let h = history.lookup(d.id) ?? []
-            h.push(d.util)
-            if h.len() > HISTORY { let _ = h.remove(0) ?? .None }
-            history.insert(d.id.clone(), h)
-        }
-        // Home, then clear each line's tail and what is left below: no flicker.
-        let frame = render(snap, history, opts).replace("\n", "\x1b[K\n")
-        std.sys.Stdio.write_out("\x1b[H$frame\x1b[J")?
-        std.time.sleep(std.time.seconds(secs.to_i64()))
-    }
+    (move wrote)?
 }
 
 pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
     let _ = std.sys.enable_vt_if_console(1)
+    if std.sys.Env.arg(0) == .Some("--compute-rows") { // see `compute_rows`
+        provide { std.Unsafe, WinSys } { std.sys.Stdio.write_out(compute_rows()) catch { std.sys.IoError { .. } => return 1 } }
+        return 0
+    }
     cli.run<Cli> { c =>
-        if c.every is .Some(n) {
-            if n == 0 || n > 86400 {
-                std.sys.Stdio.eprintln("brainz: --loop needs 1 to 86400 seconds")
-                return 2
-            }
+        let secs = c.every ?? 1
+        if secs == 0 || secs > 86400 {
+            std.sys.Stdio.eprintln("brainz: --loop needs 1 to 86400 seconds")
+            return 2
         }
-        try { run(c)?; 0 } catch {
-            std.sys.IoError { kind, .. } => {
-                // `brainz -l 1 | head` closing the pipe is a normal end.
-                if kind is .BrokenPipe { 0 } else { std.sys.Stdio.eprintln("brainz: cannot write output"); 1 }
-            },
+        let pause = std.time.seconds(secs.to_i64())
+        provide { std.Unsafe, WinSys, std.tasks.PoolTasks, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+            if !c.once && std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) { return live(c, pause) }
+            try { print(c, pause)?; 0 } catch {
+                std.sys.IoError { kind, .. } => {
+                    // `brainz -l 1 | head` closing the pipe is a normal end.
+                    if kind is .BrokenPipe { 0 } else { std.sys.Stdio.eprintln("brainz: cannot write output"); 1 }
+                },
+            }
         }
     }
 }

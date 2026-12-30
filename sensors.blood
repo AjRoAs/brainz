@@ -7,13 +7,62 @@ pub struct Device {
     pub id: str,
     pub name: str,
     pub util: Option<u64> = .None,
+    /// Memory of its own.
     pub mem_used: Option<u64> = .None,
     pub mem_total: Option<u64> = .None,
+    /// System RAM it uses, and the most it may use.
+    pub shared_used: Option<u64> = .None,
+    pub shared_total: Option<u64> = .None,
+    /// Works mainly out of system RAM.
+    pub integrated: bool = false,
+    pub mem_mhz: Option<u64> = .None,
     pub temp_c: Option<u64> = .None,
     pub watts: Option<u64> = .None,
     pub cap_watts: Option<u64> = .None,
     pub mhz: Option<u64> = .None,
     pub fan: str = "",
+    /// Compute units; multiprocessors on NVIDIA.
+    pub units: Option<u64> = .None,
+    pub shaders: Option<u64> = .None,
+    pub tensors: Option<u64> = .None,
+    /// The clock its maker rates it at.
+    pub peak_mhz: Option<u64> = .None,
+    /// Number formats, such as `f32 f16`.
+    pub types: str = "",
+    /// Its place on the PCI bus on Windows, such as `63:00.0`.
+    pub slot: str = "",
+    /// Whatever else is known, as label and value.
+    pub details: Vec<(str, str)> = [],
+}
+
+/// Sets a detail; a later, better source replaces an earlier one.
+fn Device.note(mut d: Device, label: str, value: str) {
+    if value.is_empty() { return }
+    for old in mut d.details { if old.0 == label { old.1 = value.clone(); return } }
+    d.details.push((label.clone(), value.clone()))
+}
+
+/// `gen 4 x8, 15.7 GB/s`: what the lanes carry each way after encoding.
+pub fn link_text(gen: u64, lanes: u64) -> str {
+    let per_lane = [250u64, 500, 985, 1969, 3938, 7563] // MB/s
+    if gen == 0 || gen > per_lane.len() || lanes == 0 { return "" }
+    "gen $gen x$lanes, ${tenths_of(per_lane[gen - 1] * lanes)} GB/s"
+}
+
+/// Thousandths with one decimal: 15752 is `15.7`.
+fn tenths_of(n: u64) -> str { "${n / 1000}.${n % 1000 / 100}" }
+
+/// One memory module. Speeds are in MT/s: `speed` as it runs, `rated` as it was sold.
+pub struct Module {
+    pub slot: str = "",
+    pub kind: str = "",
+    pub bytes: u64 = 0,
+    /// Data lines, without those for error correction.
+    pub bits: u64 = 0,
+    pub speed: u64 = 0,
+    pub rated: u64 = 0,
+    pub maker: str = "",
+    pub part: str = "",
 }
 
 pub struct Host {
@@ -29,6 +78,11 @@ pub struct Host {
     pub ram_total: u64 = 0,
     pub swap_used: u64 = 0,
     pub swap_total: u64 = 0,
+    pub modules: Vec<Module> = [],
+    /// Power meters inside the machine, in milliwatts.
+    pub rails: Vec<(str, u64)> = [],
+    /// Temperature sensors, in degrees.
+    pub zones: Vec<(str, u64)> = [],
 }
 
 /// One process, or one per device when it uses several.
@@ -83,16 +137,23 @@ fn ratio(part: u64, whole: u64) -> u64 {
     std.num.min((part.to_f64() * 10000.0 / whole.to_f64()).to_u64(), 10000)
 }
 
+/// Starts a new reading.
+fn Sampler.tick(mut s: Sampler) needs { std.sys.Clock } {
+    s.prev = std.mem.replace(mut s.cur, Map.new())
+    s.prev_ns = s.now_ns
+    s.now_ns = std.sys.Clock.now()
+}
+
 fn Sampler.busy_ns(mut s: Sampler, key: str, ns: u64) -> Option<u64> {
     let elapsed = sat_sub(s.now_ns, s.prev_ns)
     match s.delta(key, ns) { .Some(d) => .Some(ratio(d, elapsed)), .None => .None }
 }
 
-/// Average watts from a running total in microjoules.
-fn Sampler.watts(mut s: Sampler, key: str, uj: u64) -> Option<u64> {
+/// Average milliwatts from a running total in microjoules.
+fn Sampler.milliwatts(mut s: Sampler, key: str, uj: u64) -> Option<u64> {
     let elapsed = sat_sub(s.now_ns, s.prev_ns)
     match s.delta(key, uj) {
-        .Some(d) if elapsed > 0 => .Some((d.to_f64() * 1000.0 / elapsed.to_f64()).to_u64()),
+        .Some(d) if elapsed > 0 => .Some((d.to_f64() * 1000000.0 / elapsed.to_f64()).to_u64()),
         _ => .None,
     }
 }
@@ -206,30 +267,110 @@ fn read_host(mut s: Sampler, mut snap: Snapshot) needs { std.sys.Fs } {
 
     let temp: Option<u64> = .None
     for h in list("/sys/class/hwmon") {
-        match read("/sys/class/hwmon/$h/name") {
-            "coretemp" | "k10temp" | "zenpower" | "cpu_thermal" =>
-                temp = or(temp, scaled(read_num("/sys/class/hwmon/$h/temp1_input"), 1000)),
-            _ => {},
-        }
+        let chip = read("/sys/class/hwmon/$h/name")
+        let .Some(now) = scaled(read_num("/sys/class/hwmon/$h/temp1_input"), 1000) else { continue }
+        if chip is "coretemp" | "k10temp" | "zenpower" | "cpu_thermal" { temp = or(temp, .Some(now)) }
+        host.zones.push((chip, now))
     }
 
     // RAPL: one `package-N` domain per socket; the counter is root-only on current kernels.
     let watts: Option<u64> = .None
     for d in list("/sys/class/powercap") {
         let dir = "/sys/class/powercap/$d"
-        if !d.starts_with("intel-rapl:") || !read("$dir/name").starts_with("package") { continue }
+        if !d.starts_with("intel-rapl:") { continue }
         if read_num("$dir/energy_uj") is .Some(uj) {
-            if s.watts("rapl.$d", uj) is .Some(w) { watts = .Some((watts ?? 0) + w) }
+            if s.milliwatts("rapl.$d", uj) is .Some(mw) {
+                let name = read("$dir/name")
+                if name.starts_with("package") { watts = .Some((watts ?? 0) + mw) }
+                host.rails.push((name, mw))
+            }
         }
     }
 
+    // Root only.
+    host.modules = parse_smbios(std.sys.Fs.read("/sys/firmware/dmi/tables/DMI") ?? []).modules
+
     snap.devices.push(Device {
-        kind: "CPU", id: "cpu", name: host.cpu.clone(), util, temp_c: temp, watts,
+        kind: "CPU", id: "cpu", name: host.cpu.clone(), util, temp_c: temp, watts: scaled(watts, 1000),
+        integrated: true, shared_used: .Some(host.ram_used), shared_total: .Some(host.ram_total),
         mhz: if mhz > 0 { .Some(mhz) } else {
             scaled(read_num("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq"), 1000)
         },
     })
     snap.host = host
+}
+
+pub struct Firmware {
+    pub board: str = "",
+    pub cpu: str = "",
+    pub sockets: u64 = 0,
+    pub cores: u64 = 0,
+    pub threads: u64 = 0,
+    pub modules: Vec<Module> = [],
+}
+
+/// A little-endian number of `size` bytes; 0 past the end.
+fn le(b: [u8], at: u64, size: u64) -> u64 {
+    if at > b.len() || size > b.len() - at { return 0 }
+    let v: u64 = 0
+    for i in 0..size { v = v | (b[at + i].to_u64() << (8 * i)) }
+    v
+}
+
+/// The text whose number is at `at`.
+fn smbios_text(s: [u8], texts: Vec<str>, at: u64) -> str { texts.get(le(s, at, 1)) ?? "" }
+
+/// Reads the firmware's hardware table: SMBIOS structures, each followed by its texts.
+pub fn parse_smbios(b: [u8]) -> Firmware {
+    let out = Firmware {}
+    let at: u64 = 0
+    while at + 4 <= b.len() {
+        let size = b[at + 1].to_u64()
+        if size < 4 || at + size > b.len() { break }
+        let s = b[at..at + size]
+        // Texts are numbered from 1 and end in NUL; an empty one ends the list.
+        let texts: Vec<str> = [""]
+        let end = at + size
+        while end < b.len() && b[end] != 0 {
+            let from = end
+            while end < b.len() && b[end] != 0 { end += 1 }
+            texts.push(std.text.from_utf8_lossy(b[from..end]).trim().clone())
+            end += 1
+        }
+        at = std.num.max(end + 1, at + size + 2)
+        match s[0] {
+            2 => if out.board.is_empty() { out.board = "${smbios_text(s, texts, 4)} ${smbios_text(s, texts, 5)}".trim().clone() },
+            4 => if (le(s, 0x18, 1) & 0x40) != 0 { // the socket is populated
+                out.cpu = smbios_text(s, texts, 0x10)
+                out.sockets += 1
+                // 255 means the number is in the wider field.
+                out.cores += if le(s, 0x23, 1) == 255 { le(s, 0x2a, 2) } else { le(s, 0x23, 1) }
+                out.threads += if le(s, 0x25, 1) == 255 { le(s, 0x2e, 2) } else { le(s, 0x25, 1) }
+            },
+            17 => {
+                let n = le(s, 0x0c, 2)
+                let bytes = if n == 0x7fff { le(s, 0x1c, 4) * 1048576 }
+                    else if n == 0xffff { 0 } // unknown
+                    else if (n & 0x8000) != 0 { (n & 0x7fff) * 1024 }
+                    else { n * 1048576 }
+                if bytes == 0 { continue } // an empty slot
+                let rated = le(s, 0x15, 2)
+                let speed = le(s, 0x20, 2)
+                out.modules.push(Module {
+                    slot: "${smbios_text(s, texts, 0x10)} ${smbios_text(s, texts, 0x11)}".trim().clone(), bytes, rated,
+                    bits: if le(s, 0x0a, 2) == 0xffff { 0 } else { le(s, 0x0a, 2) },
+                    speed: if speed == 0 { rated } else { speed },
+                    kind: match le(s, 0x12, 1) {
+                        0x18 => "DDR3", 0x1a => "DDR4", 0x1b => "LPDDR", 0x1c => "LPDDR2", 0x1d => "LPDDR3",
+                        0x1e => "LPDDR4", 0x20 => "HBM", 0x21 => "HBM2", 0x22 => "DDR5", 0x23 => "LPDDR5", _ => "",
+                    },
+                    maker: smbios_text(s, texts, 0x17), part: smbios_text(s, texts, 0x1a),
+                })
+            },
+            _ => {},
+        }
+    }
+    out
 }
 
 /// `vendor`/`device` are lowercase hex without `0x`, as `pci.ids` writes them.
@@ -266,12 +407,26 @@ fn read_hwmon(mut s: Sampler, dir: str, mut d: Device) needs { std.sys.Fs } {
         d.temp_c = or(d.temp_c, scaled(read_num("$p/temp1_input"), 1000))
         d.watts = or(d.watts, scaled(or(read_num("$p/power1_average"), read_num("$p/power1_input")), 1000000))
         if d.watts is .None {
-            if read_num("$p/energy1_input") is .Some(uj) { d.watts = s.watts("energy.${d.id}", uj) }
+            if read_num("$p/energy1_input") is .Some(uj) { d.watts = scaled(s.milliwatts("energy.${d.id}", uj), 1000) }
         }
         d.cap_watts = or(d.cap_watts, scaled(read_num("$p/power1_cap"), 1000000))
         d.mhz = or(d.mhz, scaled(read_num("$p/freq1_input"), 1000000))
+        d.mem_mhz = or(d.mem_mhz, scaled(read_num("$p/freq2_input"), 1000000))
         if read_num("$p/fan1_input") is .Some(rpm) { d.fan = "${rpm}rpm" }
     }
+}
+
+/// The PCIe generation in a sysfs speed, such as `16.0 GT/s PCIe`.
+fn link_gen(path: str) -> u64 needs { std.sys.Fs } {
+    match read(path).split(" ")[0] { "2.5" => 1, "5.0" | "5" => 2, "8.0" | "8" => 3, "16.0" | "16" => 4, "32.0" | "32" => 5, "64.0" | "64" => 6, _ => 0 }
+}
+
+fn read_pci(dir: str, driver: str, mut d: Device) needs { std.sys.Fs } {
+    if !driver.is_empty() { d.note("Driver", "$driver ${read("/sys/module/$driver/version")}".trim()) }
+    d.note("PCI id", "${read("$dir/vendor")} ${read("$dir/device")}".replace("0x", "").trim())
+    d.note("PCI slot", d.id)
+    d.note("PCIe link", link_text(link_gen("$dir/current_link_speed"), read_num("$dir/current_link_width") ?? 0))
+    d.note("PCIe supported", link_text(link_gen("$dir/max_link_speed"), read_num("$dir/max_link_width") ?? 0))
 }
 
 fn read_gpu(mut s: Sampler, card: str, driver: str) -> Device needs { std.sys.Fs } {
@@ -285,10 +440,15 @@ fn read_gpu(mut s: Sampler, card: str, driver: str) -> Device needs { std.sys.Fs
         util: read_num("$dir/gpu_busy_percent"),
         mem_used: read_num("$dir/mem_info_vram_used"),
         mem_total: read_num("$dir/mem_info_vram_total"),
+        shared_used: read_num("$dir/mem_info_gtt_used"),
+        shared_total: read_num("$dir/mem_info_gtt_total"),
         // i915, then xe
         mhz: or(read_num("/sys/class/drm/$card/gt_act_freq_mhz"), read_num("$dir/tile0/gt0/freq0/act_freq")),
     }
+    // An integrated chip's own memory is a token amount.
+    if d.mem_total is .Some(own) { d.integrated = own < 536870912 }
     read_hwmon(mut s, dir, mut d)
+    read_pci(dir, driver, mut d)
     d
 }
 
@@ -306,10 +466,11 @@ fn read_npu(mut s: Sampler, accel: str) -> Device needs { std.sys.Fs } {
         kind: "NPU",
         name: if board.is_empty() { s.pci_label(dir, field(uevent, "DRIVER", "=")) } else { board },
         id, util,
-        mem_used: read_num("$dir/npu_memory_utilization"),
+        integrated: true, shared_used: read_num("$dir/npu_memory_utilization"),
         mhz: or(read_num("$dir/freq/current_freq"), read_num("$dir/npu_current_frequency_mhz")),
     }
     read_hwmon(mut s, dir, mut d)
+    read_pci(dir, field(uevent, "DRIVER", "="), mut d)
     d
 }
 
@@ -449,18 +610,23 @@ pub fn parse_nvidia(csv: str) -> Vec<Device> {
     let out: Vec<Device> = []
     for line in csv.lines() {
         let c = line.split(",")
-        if c.len() != 10 { continue }
+        if c.len() != 15 { continue }
         // "[N/A]" and "[Not Supported]" are not numbers, so they read as `.None`.
         let n: Vec<Option<u64>> = []
         for cell in c { n.push(number(cell.trim().split(".")[0])) }
-        out.push(Device {
+        let d = Device {
             kind: "GPU", id: c[0].trim(), name: c[1].trim(),
             util: n[2],
             mem_used: match n[3] { .Some(m) => .Some(m * 1048576), .None => .None },
             mem_total: match n[4] { .Some(m) => .Some(m * 1048576), .None => .None },
             temp_c: n[5], watts: n[6], cap_watts: n[7], mhz: n[8],
-            fan: match n[9] { .Some(f) => "$f%", .None => "" },
-        })
+            fan: match n[9] { .Some(f) => "$f%", .None => "" }, mem_mhz: n[10],
+        }
+        d.note("NVIDIA driver", c[11].trim())
+        // It drops to a slower generation when idle.
+        d.note("PCIe link", link_text(n[13] ?? 0, n[14] ?? 0))
+        d.note("PCIe right now", link_text(n[12] ?? 0, n[14] ?? 0))
+        out.push(move d)
     }
     out
 }
@@ -484,7 +650,7 @@ fn nvidia_smi(query: str, mut notes: Vec<str>) -> str needs { std.sys.Process } 
 
 fn read_nvidia(mut snap: Snapshot) needs { std.sys.Process } {
     let gpus = parse_nvidia(nvidia_smi(
-        "--query-gpu=uuid,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit,clocks.gr,fan.speed",
+        "--query-gpu=uuid,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit,clocks.gr,fan.speed,clocks.mem,driver_version,pcie.link.gen.current,pcie.link.gen.max,pcie.link.width.current",
         mut snap.notes,
     ))
     if gpus.is_empty() { return }
@@ -511,15 +677,21 @@ fn read_nvidia_tasks(mut snap: Snapshot) needs { std.sys.Process } {
     }
 }
 
-/// Reads everything once. On Linux, rates need two calls some time apart.
-pub fn Sampler.sample(mut s: Sampler) -> Snapshot needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    if std.os.target() is .Windows { read_windows() } else { s.sample_linux() }
+/// Reads everything, hands it to `emit`, pauses, and repeats until `emit` returns `false` or the
+/// task is cancelled. With `early`, the first ones may lack what is slow to read.
+pub fn watch(pause: std.time.Duration, early: bool, emit: |move Snapshot| -> bool) needs { WinSys, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    if std.os.target() is .Windows { return watch_windows(pause, early, emit) }
+    let s = Sampler.new()
+    // Rates need two readings some time apart.
+    let _ = s.sample_linux()
+    std.tasks.sleep(std.time.millis(500)) catch { std.tasks.Cancelled => return }
+    while emit(s.sample_linux()) {
+        std.tasks.sleep(pause) catch { std.tasks.Cancelled => return }
+    }
 }
 
 fn Sampler.sample_linux(mut s: Sampler) -> Snapshot needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    s.prev = std.mem.replace(mut s.cur, Map.new())
-    s.prev_ns = s.now_ns
-    s.now_ns = std.sys.Clock.now()
+    s.tick()
     let snap = Snapshot {}
     read_host(mut s, mut snap)
     read_nvidia(mut snap)

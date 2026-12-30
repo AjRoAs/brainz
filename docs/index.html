@@ -9,7 +9,7 @@
 <meta property="og:description" content="CPU, GPU y NPU en la misma terminal. Linux y Windows.">
 <link rel="alternate" hreflang="es" href="https://ajroas.github.io/brainz/?lang=es">
 <link rel="alternate" hreflang="en" href="https://ajroas.github.io/brainz/?lang=en">
-<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect width='16' height='16' rx='3' fill='%2317181c'/><path d='M3 13V9h2v4zm4 0V6h2v7zm4 0V3h2v10z' fill='%23ffcf33'/></svg>">
+<link rel="icon" type="image/svg+xml" href="logo.svg">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;600&family=JetBrains+Mono:wght@400;700&family=Sofia+Sans+Condensed:wght@800&display=swap">
@@ -26,7 +26,7 @@ a{color:inherit;text-underline-offset:3px}
 .band{padding:clamp(28px,4vw,60px) max(5vw,16px,calc(50vw - 620px))}
 .sun{background:var(--sun)}
 nav{display:flex;flex-wrap:wrap;gap:4px 22px;align-items:center;padding-bottom:clamp(20px,3vw,40px)}
-nav b{font:800 28px/1 "Sofia Sans Condensed","Arial Narrow",sans-serif;margin-right:auto}
+nav b{display:flex;align-items:center;gap:8px;font:800 28px/1 "Sofia Sans Condensed","Arial Narrow",sans-serif;margin-right:auto}
 nav a{padding:10px 0}
 .top{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr);gap:20px 48px;align-items:end;margin-bottom:28px}
 .get{display:flex;flex-wrap:wrap;gap:10px;margin-top:16px}
@@ -75,7 +75,7 @@ document.documentElement.lang=(l||navigator.language).startsWith('es')?'es':'en'
 </head>
 <body>
 <header class="band sun">
-  <nav aria-label="Principal"><b>brainz</b><a href="#datos"><span lang="es">Qué muestra</span><span lang="en">What it shows</span></a><a href="#instalar"><span lang="es">Instalar</span><span lang="en">Install</span></a><a href="#fuentes"><span lang="es">Fuentes</span><span lang="en">Sources</span></a><a href="https://github.com/AjRoAs/brainz">GitHub</a><button id="lang"><span lang="es">English</span><span lang="en">Español</span></button></nav>
+  <nav aria-label="Principal"><b><img src="logo.svg" width="48" height="48" alt="">brainz</b><a href="#datos"><span lang="es">Qué muestra</span><span lang="en">What it shows</span></a><a href="#instalar"><span lang="es">Instalar</span><span lang="en">Install</span></a><a href="#fuentes"><span lang="es">Fuentes</span><span lang="en">Sources</span></a><a href="https://github.com/AjRoAs/brainz">GitHub</a><button id="lang"><span lang="es">English</span><span lang="en">Español</span></button></nav>
   <div class="top">
     <h1><span lang="es">CPU, GPU y NPU en la misma terminal</span><span lang="en">CPU, GPU and NPU in one terminal</span></h1>
     <div>

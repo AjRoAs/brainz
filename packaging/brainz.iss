@@ -12,7 +12,8 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
 ChangesEnvironment=yes
-UninstallDisplayIcon={app}\brainz.exe
+SetupIconFile=packaging\brainz.ico
+UninstallDisplayIcon={app}\brainz.ico
 WizardStyle=modern
 SourceDir=..
 OutputDir=.
@@ -25,12 +26,13 @@ Name: "es"; MessagesFile: "compiler:Languages\Spanish.isl"
 [Files]
 Source: "brainz.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Runtime}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "packaging\brainz.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "README.es.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\brainz"; Filename: "{app}\brainz.exe"
+Name: "{autoprograms}\brainz"; Filename: "{app}\brainz.exe"; IconFilename: "{app}\brainz.ico"
 
 [Registry]
 Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}"; Check: NotInPath

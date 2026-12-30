@@ -1,90 +1,93 @@
 # brainz
 
-Hardware, núcleos, memoria, GPU, NPU y tareas en una sola vista, escrito en
-[Blood](https://blood-lang.org). Linux y Windows 10/11.
+**English** | [Español](README.es.md)
 
-Web y demostración: <https://ajroas.github.io/brainz/>. Binarios para Linux y Windows x86-64 en
-[Releases](https://github.com/AjRoAs/brainz/releases/latest). El de Linux se compila en Ubuntu 24.04;
-el de Windows necesita Visual C++ Redistributable.
+Hardware, cores, memory, GPU, NPU and tasks in one view, written in
+[Blood](https://blood-lang.org). Linux and Windows 10/11.
+
+Web page and demo: <https://ajroas.github.io/brainz/>. Binaries for Linux and Windows x86-64 are in
+[Releases](https://github.com/AjRoAs/brainz/releases/latest). Linux needs glibc 2.34 or later;
+Windows needs the Visual C++ Redistributable.
 
 ```bash
-brainz                  # vista en vivo, se queda abierta (q sale)
-brainz -l 5             # en vivo, con 5 s de pausa entre lecturas (por defecto, 1)
-brainz --once           # una lectura en texto y termina, estilo nvidia-smi
-brainz -d gpu -s gpu    # tareas en GPU, por memoria de GPU
-brainz -n python -u ana # por nombre y usuario
-brainz -p 42 -p 43      # por PID
-brainz -t 0 -s mem      # todas las tareas, por RAM
+brainz                  # live view, stays open (q quits)
+brainz -l 5             # live, pausing 5 s between readings (1 by default)
+brainz --once           # prints one reading and exits, like nvidia-smi
+brainz -d gpu -s gpu    # tasks on GPUs, by GPU memory
+brainz -n python -u ana # by name and user
+brainz -p 42 -p 43      # by PID
+brainz -t 0 -s mem      # every task, by RAM
 ```
 
-Pestañas, con `1` a `5`, Tab o las flechas izquierda y derecha:
+Tabs, with `1` to `5`, Tab, or the left and right arrows:
 
-| Pestaña | Contenido |
+| Tab | Contents |
 |---|---|
-| Overview | RAM, núcleos, dispositivos y tareas |
-| Compute | unidades de cómputo, shaders, núcleos tensor, TFLOPS f32 y formatos (f32, f16, f64); con ↑ y ↓ se elige un dispositivo y se ven su driver, enlace PCIe, bus y ancho de banda de memoria, cachés... |
-| Memory | por dispositivo: dedicada o compartida, usada, total, libre y reloj; módulos de RAM con su velocidad |
-| Power | temperatura y vatios por dispositivo, medidores del procesador y sensores del sistema |
-| Tasks | solo las tareas |
+| Overview | RAM, cores, devices and tasks |
+| Compute | compute units, shaders, tensor cores, f32 TFLOPS and formats (f32, f16, f64); ↑ and ↓ choose a device to see its driver, PCIe link, memory bus and bandwidth, caches... |
+| Memory | per device: dedicated or shared, used, total, free and clock; RAM modules and their speed |
+| Power | temperature and watts per device, the processor's power meters and the system's sensors |
+| Tasks | tasks only |
 
-Teclas: `c`, `m` y `g` ordenan por CPU, RAM y memoria de GPU; las flechas arriba y abajo, RePág, AvPág, Inicio,
-Fin y la rueda del ratón recorren las tareas; `q` o Ctrl-C salen. Las barras pasan a amarillo
-desde el 60% y a rojo desde el 85%.
+Keys: `c`, `m` and `g` sort by CPU, RAM and GPU memory; the up and down arrows, PgUp, PgDn, Home,
+End and the mouse wheel scroll the tasks; `q` or Ctrl-C quits. Bars turn yellow from 60% and red
+from 85%.
 
-Si la salida no es una terminal (`brainz | head`), imprime una lectura y termina; con `-l`, una
-tras otra.
+If the output is not a terminal (`brainz | head`), it prints one reading and exits; with `-l`, one
+after another.
 
-En la columna CPU de las tareas, 100% es un núcleo completo.
+In the tasks' CPU column, 100% is one whole core.
 
-## De dónde salen los datos
+## Where the data comes from
 
-| Linux | Fuente |
+| Linux | Source |
 |---|---|
-| CPU, RAM y tareas | `/proc`, hwmon, RAPL (la potencia necesita root) |
-| GPU NVIDIA | `nvidia-smi`, que instala el driver |
-| GPU AMD | sysfs de `amdgpu`; no necesita ROCm |
-| GPU Intel | sysfs y `fdinfo` de `i915`/`xe` |
-| NPU Intel | sysfs de `intel_vpu` (kernel 6.11+; memoria desde 6.15) |
-| NPU AMD | `amdxdna`; uso solo si el driver lo publica en `fdinfo` |
+| CPU, RAM and tasks | `/proc`, hwmon, RAPL (power needs root) |
+| NVIDIA GPU | `nvidia-smi`, which the driver installs |
+| AMD GPU | `amdgpu`'s sysfs; ROCm is not needed |
+| Intel GPU | sysfs and `fdinfo` of `i915`/`xe` |
+| Intel NPU | `intel_vpu`'s sysfs (kernel 6.11+; memory since 6.15) |
+| AMD NPU | `amdxdna`; load only if the driver publishes it in `fdinfo` |
 
-| Windows | Fuente |
+| Windows | Source |
 |---|---|
-| CPU, RAM y tareas | `ntdll` y `kernel32`; el usuario de cada tarea, `wtsapi32` |
-| Placa y módulos de RAM | tabla SMBIOS del firmware |
-| GPU y NPU | Direct3D (`gdi32`) y los contadores del Administrador de tareas (`pdh`) |
-| Vatios y temperatura del sistema | contadores "Energy Meter" y "Thermal Zone", si el equipo los tiene |
-| Cómputo | OpenCL, una sola vez y en un proceso aparte |
-| GPU NVIDIA | además `nvidia-smi`, para temperatura y potencia |
+| CPU, RAM and tasks | `ntdll` and `kernel32`; each task's user, `wtsapi32` |
+| Board and RAM modules | the firmware's SMBIOS table |
+| GPU and NPU | Direct3D (`gdi32`) and Task Manager's counters (`pdh`) |
+| Driver and PCIe link | device manager (`cfgmgr32`) |
+| System watts and temperature | the "Energy Meter" and "Thermal Zone" counters, if the machine has them |
+| Compute | OpenCL, once and in a separate process |
+| NVIDIA GPU | also `nvidia-smi`, for temperature and power, and `nvml` for the memory bus |
 
-En Windows la vista aparece enseguida y se completa en unos segundos: Windows tarda más de uno en
-abrir sus contadores, y OpenCL carga los drivers de todas las GPU.
+On Windows the view appears at once and fills in within a few seconds: Windows takes over a second
+to open its counters, and OpenCL loads the drivers of every GPU.
 
-Cómo leer los datos nuevos:
+How to read the figures:
 
-- La memoria compartida es un límite, no una reserva: lo libre nunca pasa de la RAM libre.
-- Los vatios de la CPU son los del procesador entero, con su GPU y su NPU.
-- `TZ01` y similares son zonas térmicas de la placa, no la temperatura de la CPU, que Windows no
-  da sin un driver propio.
-- Los TFLOPS f32 son el máximo teórico: shaders × 2 × el reloj nominal que da OpenCL. Los núcleos
-  tensor y shaders de NVIDIA se deducen de su generación, porque ningún API los da. Operan sobre
-  todo en f16 y enteros, así que no suman a los f32.
-- El ancho de banda PCIe es el máximo del enlace en cada sentido, no el tráfico. En reposo, las
-  NVIDIA bajan de generación: es la línea "PCIe right now". Las GPU y NPU integradas anuncian un
-  enlace, pero van dentro del chip.
-- Las NPU no publican unidades ni formatos.
-- En Linux no hay datos de cómputo, y los módulos de RAM solo se ven como root.
+- Shared memory is a limit, not a reserve: free never exceeds free RAM.
+- CPU watts are the whole processor's, with its GPU and NPU.
+- `TZ01` and the like are thermal zones of the board, not the CPU's temperature, which Windows does
+  not give without a dedicated driver.
+- f32 TFLOPS are the theoretical peak: shaders × 2 × the rated clock OpenCL gives. NVIDIA's tensor
+  cores and shaders are worked out from the GPU's generation, as OpenCL does not report them. Tensor
+  cores work mostly in f16 and integers, so they add nothing to the f32 figure.
+- PCIe bandwidth is the link's maximum each way, not traffic. NVIDIA GPUs drop to a slower
+  generation when idle: that is the "PCIe right now" line. Integrated GPUs and NPUs announce a link,
+  but sit inside the chip.
+- NPUs publish neither units nor formats.
+- On Linux there is no compute data, and RAM modules only show for root.
 
-`-` significa que el driver no publica el dato. Sin root solo se ven tus propios procesos,
-y el uso de las GPU Intel solo cuenta esos.
+`-` means the driver does not publish the figure. Without root on Linux you only see the devices
+your own processes use, and Intel GPU load only counts those.
 
-La memoria por proceso es la residente total (VRAM más memoria compartida). En NVIDIA sobre Linux
-solo se listan procesos de cómputo (CUDA), no los gráficos.
+Memory per process is all it holds resident (VRAM plus shared memory). With NVIDIA on Linux only
+compute (CUDA) processes are listed, not graphics ones.
 
-## Compilar
+## Building
 
-Necesita Blood 0.0.28 y Clang 16+. En Windows, también Visual Studio Build Tools con el SDK.
+Needs Blood 0.0.28 and Clang 16+. On Windows, also Visual Studio Build Tools with the SDK.
 
 ```bash
-blood build -o brainz   # brainz.exe en Windows
+blood build -o brainz   # brainz.exe on Windows
 blood test
 ```

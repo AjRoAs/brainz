@@ -1,0 +1,7 @@
+/// One view of CPU, GPU and NPU usage on Linux and Windows.
+Package {
+    name: "brainz"
+    version: "0.2.0"
+    entry: "brainz.main"
+    ffi: Ffi {} // std.os.Libc, to turn on escape codes in the Windows console
+}

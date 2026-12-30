@@ -1,0 +1,240 @@
+namespace brainz
+
+const GIB: u64 = 1073741824
+
+/// Answers `nvidia-smi` like a machine with one busy GPU and one CUDA process.
+layer FakeSmi: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let out = if cmd.args[0].starts_with("--query-gpu") {
+            "GPU-aa, NVIDIA GeForce RTX 4090, 87, 20480, 24564, 71, 390.55, 450.00, 2610, 62\n"
+        } else { "GPU-aa, 42, 18000\n" }
+        std.sys.Output { status: std.sys.Exit.Code { code: 0 }, stdout: out, stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "" }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } {}
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.write_text(path, text)?
+}
+
+fn fake_cpu(busy: u64, idle: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    put("/proc/stat", "cpu  $busy 0 0 $idle 0 0 0 0 0 0\ncpu0 $busy 0 0 0 0 0 0 0 0 0\ncpu1 0 0 0 $idle 0 0 0 0 0 0\nintr 5\n")?
+    for i in 0..2 {
+        put("/sys/devices/system/cpu/cpu$i/topology/thread_siblings_list", "0-1\n")?
+        put("/sys/devices/system/cpu/cpu$i/topology/physical_package_id", "0\n")?
+    }
+    put("/proc/cpuinfo", "processor\t: 0\nmodel name\t: Test CPU\ncpu MHz\t\t: 3200.123\nprocessor\t: 1\n")?
+    put("/proc/meminfo", "MemTotal:       16777216 kB\nMemAvailable:   12582912 kB\nSwapTotal: 2097152 kB\nSwapFree: 1048576 kB\n")?
+    put("/etc/passwd", "root:x:0:0::/:/bin/sh\nana:x:1000:1000::/:/bin/sh\n")?
+}
+
+/// `used` CPU ticks; the name is hostile on purpose.
+fn fake_task(pid: u64, used: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    put("/proc/$pid/stat", "$pid (a) b) S 1 1 1 0 -1 0 0 0 0 0 $used 0 0 0 20 0 1 0 777 0 0\n")?
+    put("/proc/$pid/status", "Name:\ta) b\nUid:\t1000\t1000\t1000\t1000\nVmRSS:\t   3072 kB\n")?
+    std.sys.Fs.make_dir_all("/proc/$pid/fd")?
+}
+
+fn fdinfo(pdev: str, body: str) -> str { "pos:\t0\ndrm-client-id:\t7\ndrm-pdev:\t$pdev\n$body" }
+
+fn find(snap: Snapshot, id: str) -> Device {
+    for d in snap.devices { if d.id == id { return d.clone() } }
+    assert false
+    snap.devices[0].clone()
+}
+
+test "one table covers CPU, NVIDIA, AMD, Intel and both NPU drivers" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, FakeSmi } {
+        fake_cpu(100, 100)?
+        put("/usr/share/misc/pci.ids", "# c\n1002  AMD\n\t744c  Navi 31\n\t\t1002 0e3b  sub\n8086  Intel\n\t56a0  DG2 [Arc A770]\n\t7d1d  Meteor Lake NPU\n")?
+        // Discrete AMD, plus a connector and a display-only chip that must not be listed.
+        let amd = "/sys/class/drm/card0/device"
+        put("$amd/uevent", "DRIVER=amdgpu\nPCI_SLOT_NAME=0000:03:00.0\n")?
+        put("$amd/drm/renderD128/dev", "")?
+        put("$amd/vendor", "0x1002\n")?
+        put("$amd/device", "0x744c\n")?
+        put("$amd/gpu_busy_percent", "55\n")?
+        put("$amd/mem_info_vram_used", "${GIB * 6}\n")?
+        put("$amd/mem_info_vram_total", "${GIB * 24}\n")?
+        put("$amd/hwmon/hwmon3/temp1_input", "64000\n")?
+        put("$amd/hwmon/hwmon3/power1_average", "210000000\n")?
+        put("$amd/hwmon/hwmon3/freq1_input", "2500000000\n")?
+        put("/sys/class/drm/card0-DP-1/status", "connected\n")?
+        put("/sys/class/drm/card9/device/uevent", "DRIVER=ast\nPCI_SLOT_NAME=0000:09:00.0\n")?
+        // Intel exposes no busy file: utilization comes from fdinfo.
+        let arc = "/sys/class/drm/card1/device"
+        put("$arc/uevent", "DRIVER=xe\nPCI_SLOT_NAME=0000:04:00.0\n")?
+        put("$arc/drm/renderD129/dev", "")?
+        put("$arc/vendor", "0x8086\n")?
+        put("$arc/device", "0x56a0\n")?
+        put("$arc/hwmon/hwmon4/energy1_input", "1000000\n")?
+        // The proprietary NVIDIA card is already covered by nvidia-smi.
+        put("/sys/class/drm/card2/device/uevent", "DRIVER=nvidia\nPCI_SLOT_NAME=0000:01:00.0\n")?
+        put("/sys/class/drm/card2/device/drm/renderD130/dev", "")?
+        let vpu = "/sys/class/accel/accel0/device"
+        put("$vpu/uevent", "DRIVER=intel_vpu\nPCI_SLOT_NAME=0000:00:0b.0\n")?
+        put("$vpu/vendor", "0x8086\n")?
+        put("$vpu/device", "0x7d1d\n")?
+        put("$vpu/npu_busy_time_us", "1000\n")?
+        put("$vpu/npu_memory_utilization", "${GIB}\n")?
+        put("/sys/class/accel/accel1/device/uevent", "DRIVER=amdxdna\nPCI_SLOT_NAME=0000:c5:00.1\n")?
+        put("/sys/class/accel/accel1/device/vbnv", "NPU Strix\n")?
+        // The same client through two descriptors must count once.
+        put("/proc/42/comm", "game\n")?
+        put("/proc/7/comm", "idle-thing\n")?
+        fake_task(42, 1000)?
+        fake_task(7, 5)?
+        for fd in ["5", "6"] {
+            std.sys.Fs.symlink("/dev/dri/renderD129", "/proc/42/fd/$fd")?
+            put("/proc/42/fdinfo/$fd", fdinfo("0000:04:00.0", "drm-cycles-rcs:\t100\ndrm-total-cycles-rcs:\t1000\ndrm-resident-vram0:\t2048 KiB\n"))?
+        }
+
+        let s = Sampler.new()
+        let first = s.sample_linux()
+        assert first.devices[0].util is .None
+
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        fake_cpu(130, 170)?
+        fake_task(42, 1025)?
+        put("$arc/hwmon/hwmon4/energy1_input", "91000000\n")?
+        put("$vpu/npu_busy_time_us", "251000\n")?
+        for fd in ["5", "6"] {
+            put("/proc/42/fdinfo/$fd", fdinfo("0000:04:00.0", "drm-cycles-rcs:\t500\ndrm-total-cycles-rcs:\t2000\ndrm-resident-vram0:\t2048 KiB\n"))?
+        }
+        let snap = s.sample_linux()
+
+        assert snap.devices.len() == 6
+        let cpu = find(snap, "cpu")
+        assert cpu.util == .Some(30)
+        assert cpu.name == "Test CPU"
+        assert cpu.mhz == .Some(3200)
+        let h = snap.host
+        assert h.sockets == 1 && h.cores == 1 && h.threads == 2
+        assert h.load == [.Some(100), .Some(0)]
+        assert h.ram_used == 4 * GIB
+        assert h.swap_used == GIB
+        let nv = find(snap, "GPU-aa")
+        assert nv.util == .Some(87)
+        assert nv.watts == .Some(390)
+        let radeon = find(snap, "0000:03:00.0")
+        assert radeon.name == "Navi 31"
+        assert radeon.util == .Some(55)
+        assert radeon.temp_c == .Some(64)
+        assert radeon.watts == .Some(210)
+        assert radeon.mhz == .Some(2500)
+        let xe = find(snap, "0000:04:00.0")
+        assert xe.util == .Some(40)
+        assert xe.watts == .Some(90)
+        let npu = find(snap, "0000:00:0b.0")
+        assert npu.kind == "NPU"
+        assert npu.util == .Some(25)
+        assert npu.mem_used == .Some(GIB)
+        assert find(snap, "0000:c5:00.1").name == "NPU Strix"
+        assert find(snap, "0000:c5:00.1").util is .None
+
+        // pid 42 uses two devices, so it has two rows; pid 7 uses none.
+        assert snap.tasks.len() == 3
+        let table = render(snap, Map.new(), Cli {})
+        assert table.contains("NVIDIA GeForce RTX 4090")
+        assert table.contains("6.0/24.0")
+        assert table.contains("NPU1")
+        assert table.contains("3 of 3 tasks")
+        // 25 of the 100 ticks two cores offered: half of one core.
+        assert table.contains("42       ana          50%    3        GPU2  40%   2        game")
+        assert table.contains("42       ana          50%    3        GPU0  -     18000    game")
+
+        assert render(snap, Map.new(), Cli { name: .Some("IDLE") }).contains("1 of 1 tasks")
+        assert render(snap, Map.new(), Cli { pid: [42] }).contains("2 of 2 tasks")
+        assert render(snap, Map.new(), Cli { user: .Some("root") }).contains("0 of 0 tasks")
+        assert render(snap, Map.new(), Cli { dev: .Some("gpu") }).contains("2 of 2 tasks")
+        assert render(snap, Map.new(), Cli { dev: .Some("gpu2") }).contains("1 of 1 tasks")
+        assert render(snap, Map.new(), Cli { dev: .Some("npu") }).contains("0 of 0 tasks")
+        assert render(snap, Map.new(), Cli { top: .Some(1), sort: .Some(.Gpu) }).contains("1 of 3 tasks")
+    }
+}
+
+test "an empty /proc and /sys is not a crash" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test } {
+        let s = Sampler.new()
+        let snap = s.sample_linux()
+        assert snap.devices.len() == 1
+        assert snap.devices[0].util is .None
+    }
+}
+
+test "fdinfo nanoseconds and engine capacity" {
+    let c = parse_fdinfo(fdinfo("0000:00:02.0", "drm-engine-video:\t50 ns\ndrm-engine-capacity-video:\t2\ndrm-memory-vram:\t1 MiB\n"))
+    let .Some(c) = c else { assert false; return }
+    assert c.engines.len() == 1
+    assert c.engines[0].1 == 50
+    assert c.engines[0].3 == 2
+    assert c.mem == 1048576
+    assert parse_fdinfo("pos:\t0\n") is .None
+}
+
+test "nvidia-smi columns it cannot fill" {
+    let d = parse_nvidia("GPU-b, Tesla T4, [N/A], 10, 16384, 40, [Not Supported], 70.00, 300, [N/A]\nFailed to initialize NVML\n")
+    assert d.len() == 1
+    assert d[0].util is .None
+    assert d[0].watts is .None
+    assert d[0].cap_watts == .Some(70)
+}
+
+test "process names cannot send escape codes" {
+    assert clean("a\x1b[2Jb\nc") == "a[2Jbc"
+    assert spark([.Some(0), .None, .Some(100)]) == "▁ █"
+}
+
+test "Windows rows become the same snapshot" {
+    let amd = "luid_0x00000000_0x0000a1b2_phys_0"
+    let npu = "luid_0x00000000_0x0000c3d4_phys_0"
+    let igpu = "luid_0x00000000_0x0000e5f6_phys_0"
+    let text = """
+begin
+os	Microsoft Windows 11 Pro (10.0.26100)
+ram	16777216	12582912
+board	ASUS PRIME
+cpu	AMD Ryzen 7	8	16	3800
+swap	2048	1024
+core	0	90
+core	_Total	12
+adapter	0x00000000_0x0000a1b2	NVIDIA GeForce RTX 4090	25757220864
+adapter	0x00000000_0x0000c3d4	Intel(R) AI Boost	0
+adapter	0x00000000_0x0000e5f6	Intel(R) Graphics	134217728
+npu	Intel(R) AI Boost
+gpumem	$amd	1000	0
+gpumem	$npu	0	1048576
+gpumem	$igpu	1048576	2097152
+engine	pid_10_${amd}_eng_0_engtype_3D	5
+engine	pid_10_${npu}_eng_0_engtype_Neural	30
+engine	pid_11_${npu}_eng_0_engtype_Neural	20
+engine	pid_10_${igpu}_eng_0_engtype_3D	0
+procmem	pid_10_$npu	0	1048576
+task	10	python	150	2097152	PC\\ana
+task	11	camera	0	1048576	
+task	12	notepad	0	1048576	
+end
+"""
+    let snap = Snapshot { devices: parse_nvidia("GPU-aa, NVIDIA GeForce RTX 4090, 87, 20480, 24564, 71, 390.55, 450.00, 2610, 62") }
+    parse_windows(text, mut snap)
+    assert snap.host.cores == 8 && snap.host.threads == 16 && snap.host.load == [.Some(90)]
+    assert snap.host.ram_used == 4 * GIB
+    assert snap.devices.len() == 4
+    assert snap.devices[0].util == .Some(12)
+    let ai = find(snap, "0x00000000_0x0000c3d4")
+    assert ai.kind == "NPU" && ai.name == "Intel(R) AI Boost"
+    assert ai.util == .Some(50)
+    assert find(snap, "0x00000000_0x0000e5f6").mem_used == .Some(3145728)
+    // nvidia-smi's richer row wins, and tasks still find it.
+    assert find(snap, "0x00000000_0x0000a1b2").watts == .Some(390)
+    let table = render(snap, Map.new(), Cli { dev: .Some("gpu") })
+    assert table.contains("1 of 1 tasks")
+    assert render(snap, Map.new(), Cli { dev: .Some("npu") }).contains("2 of 2 tasks")
+    assert render(snap, Map.new(), Cli { user: .Some("ana"), dev: .Some("npu") }).contains("1 of 1 tasks")
+    assert render(snap, Map.new(), Cli { name: .Some("notepad") }).contains("1 of 1 tasks")
+}

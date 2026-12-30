@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>brainz, monitor de CPU, GPU y NPU</title>
-<meta name="description" content="Monitor de terminal para Linux y Windows: CPU, GPU, NPU, memoria, vatios y tareas en una sola vista. Un ejecutable, sin instalación.">
+<meta name="description" content="Monitor de terminal para Linux y Windows: CPU, GPU, NPU, memoria, vatios y tareas en una sola vista. Con instaladores o como un solo ejecutable.">
 <meta property="og:title" content="brainz">
 <meta property="og:description" content="CPU, GPU y NPU en la misma terminal. Linux y Windows.">
 <link rel="alternate" hreflang="es" href="https://ajroas.github.io/brainz/?lang=es">
@@ -81,8 +81,9 @@ document.documentElement.lang=(l||navigator.language).startsWith('es')?'es':'en'
     <div>
       <p><span lang="es">Un ejecutable para Linux y Windows que reúne carga, memoria, vatios, temperaturas y tareas de todos los procesadores del equipo.</span><span lang="en">One executable for Linux and Windows that brings together the load, memory, watts, temperatures and tasks of every processor in the machine.</span></p>
       <div class="get">
-        <a class="btn" href="https://github.com/AjRoAs/brainz/releases/latest/download/brainz-windows-x86_64.zip"><span lang="es">Descargar para Windows</span><span lang="en">Download for Windows</span></a>
-        <a class="btn" href="https://github.com/AjRoAs/brainz/releases/latest/download/brainz-linux-x86_64.tar.gz"><span lang="es">Descargar para Linux</span><span lang="en">Download for Linux</span></a>
+        <a class="btn" href="https://github.com/AjRoAs/brainz/releases/latest/download/brainz-windows-x86_64-setup.exe"><span lang="es">Descargar para Windows</span><span lang="en">Download for Windows</span></a>
+        <a class="btn" href="https://github.com/AjRoAs/brainz/releases/latest/download/brainz-linux-x86_64.deb"><span lang="es">Debian y Ubuntu (.deb)</span><span lang="en">Debian and Ubuntu (.deb)</span></a>
+        <a class="btn" href="https://github.com/AjRoAs/brainz/releases/latest/download/brainz-linux-x86_64.rpm">Fedora (.rpm)</a>
       </div>
     </div>
   </div>
@@ -107,16 +108,20 @@ document.documentElement.lang=(l||navigator.language).startsWith('es')?'es':'en'
 </section>
 
 <section class="band sun" id="instalar">
-  <h2><span lang="es">Descomprime y ejecuta</span><span lang="en">Unpack and run</span></h2>
+  <h2><span lang="es">Instala y ejecuta</span><span lang="en">Install and run</span></h2>
   <div class="cols">
     <div><h3><span lang="es">Windows 10 y 11, x86-64</span><span lang="en">Windows 10 and 11, x86-64</span></h3>
-<pre>Expand-Archive brainz-windows-x86_64.zip .
-.\brainz.exe</pre>
-      <p><span lang="es">El ejecutable no está firmado, así que SmartScreen puede avisar la primera vez. Si falta <code>VCRUNTIME140.dll</code>, instala <a href="https://aka.ms/vs/17/release/vc_redist.x64.exe">Visual C++ Redistributable</a>.</span><span lang="en">The executable is not signed, so SmartScreen may warn you the first time. If <code>VCRUNTIME140.dll</code> is missing, install the <a href="https://aka.ms/vs/17/release/vc_redist.x64.exe">Visual C++ Redistributable</a>.</span></p></div>
+<pre>.\brainz-windows-x86_64-setup.exe
+brainz</pre>
+      <p><span lang="es">El instalador no pide permisos de administrador. Añade <code>brainz</code> al PATH y al menú Inicio, y se quita desde Aplicaciones instaladas. Abre una terminal nueva para usarlo. No está firmado, así que SmartScreen puede avisar la primera vez.</span><span lang="en">The installer does not ask for administrator rights. It adds <code>brainz</code> to your PATH and the Start menu, and you can remove it from Installed apps. Open a new terminal to use it. It is not signed, so SmartScreen may warn you the first time.</span></p>
+      <p style="margin-top:12px"><span lang="es">Sin instalar: descomprime el <a href="https://github.com/AjRoAs/brainz/releases/latest/download/brainz-windows-x86_64.zip">.zip</a> y ejecuta <code>brainz.exe</code>. Si falta <code>VCRUNTIME140.dll</code>, instala <a href="https://aka.ms/vs/17/release/vc_redist.x64.exe">Visual C++ Redistributable</a>.</span><span lang="en">Without installing: unpack the <a href="https://github.com/AjRoAs/brainz/releases/latest/download/brainz-windows-x86_64.zip">.zip</a> and run <code>brainz.exe</code>. If <code>VCRUNTIME140.dll</code> is missing, install the <a href="https://aka.ms/vs/17/release/vc_redist.x64.exe">Visual C++ Redistributable</a>.</span></p></div>
     <div><h3>Linux, x86-64</h3>
-<pre>tar -xzf brainz-linux-x86_64.tar.gz
-./brainz</pre>
-      <p><span lang="es">Necesita glibc 2.34 o posterior. Como root verás también la potencia de la CPU, los módulos de RAM y las GPU de otros usuarios.</span><span lang="en">Needs glibc 2.34 or later. As root you also see CPU power, RAM modules and other users’ GPU tasks.</span></p></div>
+<pre># Debian 12+, Ubuntu 24.04+
+sudo apt install ./brainz-linux-x86_64.deb
+# Fedora
+sudo dnf install ./brainz-linux-x86_64.rpm</pre>
+      <p><span lang="es">En otras distribuciones, o sin instalar: descomprime el <a href="https://github.com/AjRoAs/brainz/releases/latest/download/brainz-linux-x86_64.tar.gz">.tar.gz</a> y ejecuta <code>./brainz</code>.</span><span lang="en">On other distributions, or without installing: unpack the <a href="https://github.com/AjRoAs/brainz/releases/latest/download/brainz-linux-x86_64.tar.gz">.tar.gz</a> and run <code>./brainz</code>.</span></p>
+      <p style="margin-top:12px"><span lang="es">Necesita glibc 2.36 o posterior. Como root verás también la potencia de la CPU, los módulos de RAM y las GPU de otros usuarios.</span><span lang="en">Needs glibc 2.36 or later. As root you also see CPU power, RAM modules and other users’ GPU tasks.</span></p></div>
     <div><h3><span lang="es">Opciones habituales</span><span lang="en">Common options</span></h3>
 <pre><span lang="es">brainz -l 5             # pausa de 5 s
 brainz --once           # una lectura en texto

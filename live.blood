@@ -4,7 +4,7 @@ namespace brainz
 /// Readings kept: enough for a chart across half of a very wide terminal.
 const HISTORY: u64 = 240
 
-const TABS: [str; 7] = ["1 Overview", "2 Compute", "3 Memory", "4 Power", "5 Tasks", "6 Graphs", "7 System"]
+const TABS: [str; 8] = ["1 Overview", "2 Compute", "3 Memory", "4 Power", "5 Tasks", "6 Graphs", "7 System", "8 Disks"]
 
 enum Msg { Read { snap: Snapshot } }
 
@@ -12,11 +12,11 @@ struct Live {
     opts: Cli,
     sort: Sort,
     snap: Option<Snapshot> = .None,
-    /// Utilization per device id, and memory use per `<id> memory`, oldest first.
+    /// Past readings of each `Series`, oldest first.
     history: Map<str, Vec<Option<u64>>> = Map.new(),
     /// Which of `TABS` is open.
     tab: u64 = 0,
-    /// Device chosen in the compute tab, and the first one shown in the graphs tab.
+    /// Device chosen in the compute tab; in the others without tasks, how far they are scrolled.
     chosen: u64 = 0,
     /// Row of the chosen task.
     row: u64 = 0,
@@ -48,10 +48,7 @@ fn Live.remember(mut s: Live, key: str, value: Option<u64>) {
 fn update(mut s: Live, move msg: Msg) -> tui.Action needs { WinSys, std.sys.Fs } {
     match move msg {
         .Read(snap) => {
-            for d in snap.devices {
-                s.remember(d.id, d.util)
-                s.remember("${d.id} memory", mem_percent(d))
-            }
+            for c in all_series(snap) { s.remember(c.key, c.now) }
             if s.open.clone() is .Some(old) {
                 for t in snap.tasks { if t.pid == old.pid && t.born == old.born && t.dev == old.dev { s.open = .Some(t.clone()) } }
                 s.facts = task_facts(mut s.win, old)
@@ -80,12 +77,12 @@ fn on_dialog_key(mut s: Live, t: Task, code: u32) -> tui.Action needs { WinSys, 
 fn Live.lists(s: Live) -> bool { s.tab == 0 || s.tab == 4 }
 
 fn on_event(mut s: Live, ev: terminal.Event) -> tui.Action needs { WinSys, std.sys.Fs, std.sys.Process } {
-    let by_device = s.tab == 1 || s.tab == 5
+    let other = !s.lists()
     match ev {
         .Mouse { .. } if s.open is .Some(_) => return .None,
         .Mouse { kind, .. } => {
-            if by_device && kind == terminal.MOUSE_SCROLL_UP { s.chosen = sat_sub(s.chosen, 1) }
-            else if by_device && kind == terminal.MOUSE_SCROLL_DOWN { s.chosen += 1 }
+            if other && kind == terminal.MOUSE_SCROLL_UP { s.chosen = sat_sub(s.chosen, 1) }
+            else if other && kind == terminal.MOUSE_SCROLL_DOWN { s.chosen += 1 }
             else if kind == terminal.MOUSE_SCROLL_UP { s.row = sat_sub(s.row, 3) }
             else if kind == terminal.MOUSE_SCROLL_DOWN { s.row += 3 }
             else { return .None }
@@ -95,15 +92,15 @@ fn on_event(mut s: Live, ev: terminal.Event) -> tui.Action needs { WinSys, std.s
             s.said = ""
             if s.open.clone() is .Some(t) { return on_dialog_key(mut s, t, code) }
             if code == 'q' { return .Quit }
-            if code >= '1' && code < '1' + TABS.len().to_u32() { s.tab = (code - '1').to_u64() }
-            else if code == terminal.KEY_TAB || code == terminal.KEY_RIGHT { s.tab = (s.tab + 1) % TABS.len() }
-            else if code == terminal.KEY_LEFT { s.tab = (s.tab + TABS.len() - 1) % TABS.len() }
+            if code >= '1' && code < '1' + TABS.len().to_u32() { s.tab = (code - '1').to_u64(); s.chosen = 0 }
+            else if code == terminal.KEY_TAB || code == terminal.KEY_RIGHT { s.tab = (s.tab + 1) % TABS.len(); s.chosen = 0 }
+            else if code == terminal.KEY_LEFT { s.tab = (s.tab + TABS.len() - 1) % TABS.len(); s.chosen = 0 }
             else if code == 'c' { s.sort = .Cpu; s.row = 0 }
             else if code == 'm' { s.sort = .Mem; s.row = 0 }
             else if code == 'g' { s.sort = .Gpu; s.row = 0 }
-            else if by_device && code == terminal.KEY_UP { s.chosen = sat_sub(s.chosen, 1) }
-            else if by_device && code == terminal.KEY_DOWN { s.chosen += 1 } // draw clamps it
-            else if !s.lists() { return .None }
+            else if other && code == terminal.KEY_UP { s.chosen = sat_sub(s.chosen, 1) }
+            else if other && code == terminal.KEY_DOWN { s.chosen += 1 } // draw clamps it
+            else if other { return .None }
             else if code == terminal.KEY_UP { s.row = sat_sub(s.row, 1) }
             else if code == terminal.KEY_DOWN { s.row += 1 }
             else if code == terminal.KEY_PAGE_UP { s.row = sat_sub(s.row, s.page) }
@@ -267,42 +264,97 @@ fn draw_pairs(mut v: tui.View<Msg>, rows: Vec<(str, str)>) {
     }
 }
 
-/// One card per device and measure: its past as a chart, `rows` lines high.
-fn draw_chart(mut v: tui.View<Msg>, s: Live, key: str, title: str, now: Option<u64>, about: str, columns: u64, rows: u64) {
-    let th = v.theme()
-    tui.kit.card(mut v, key, width: .Fill) { mut v =>
-        v.row(width: .Fill, height: .fixed(1), gap: 1) { mut v =>
-            put_cell(mut v, title, .Hug, th.title)
-            put_cell(mut v, about, .Fill, th.quiet)
-            put_cell(mut v, show(now, "%"), .fixed(4), heat(th, now), true)
+@derive(Copy, Eq)
+enum Unit { Percent, Celsius, Watts, Megahertz, Rate }
+
+fn unit_text(value: Option<u64>, unit: Unit) -> str {
+    match unit { .Percent => show(value, "%"), .Celsius => show(value, "C"), .Watts => show(value, "W"), .Megahertz => show(value, "MHz"), .Rate => rate_text(value) }
+}
+
+/// Something worth a chart. `key` finds its past in `Live.history`.
+struct Series { key: str, title: str, about: str = "", now: Option<u64>, unit: Unit }
+
+/// Every chart the graphs tab has: what each device publishes, then network and disks.
+fn all_series(snap: Snapshot) -> Vec<Series> {
+    let out: Vec<Series> = []
+    let labels = label_devices(snap.devices)
+    for d in snap.devices {
+        let label = labels.lookup(d.id) ?? ""
+        out.push(Series { key: d.id.clone(), title: "$label load", about: d.name.clone(), now: d.util, unit: .Percent })
+        out.push(Series { key: "${d.id} memory", title: if d.kind == "CPU" { "RAM" } else { "$label memory" }, about: "${mem_text(d)} GiB", now: mem_percent(d), unit: .Percent })
+        for m in [("heat", d.temp_c, Unit.Celsius), ("power", d.watts, Unit.Watts), ("clock", d.mhz, Unit.Megahertz)] {
+            if m.1 is .Some(_) { out.push(Series { key: "${d.id} ${m.0}", title: "$label ${m.0}", now: m.1, unit: m.2 }) }
         }
-        let lines = chart(s.history.lookup(key) ?? [], columns, rows)
-        for r in 0..rows {
-            v.row(width: .Fill, height: .fixed(1), gap: 1) { mut v =>
-                put_cell(mut v, if r == 0 { "100%" } else if r + 1 == rows { "0%" } else { "" }, .fixed(4), th.faint, true)
-                // Each line has the colour of the load it stands for.
-                put_cell(mut v, lines[r], .Fill, heat(th, .Some((rows - 1 - r) * 100 / rows)))
+    }
+    for n in snap.host.nets {
+        out.push(Series { key: "net ${n.id} down", title: "${n.id} received", about: n.name.clone(), now: n.down, unit: .Rate })
+        out.push(Series { key: "net ${n.id} up", title: "${n.id} sent", about: n.name.clone(), now: n.up, unit: .Rate })
+    }
+    for d in snap.host.disks {
+        out.push(Series { key: "disk ${d.id} read", title: "${d.id} read", about: d.name.clone(), now: d.read, unit: .Rate })
+        out.push(Series { key: "disk ${d.id} written", title: "${d.id} written", about: d.name.clone(), now: d.written, unit: .Rate })
+    }
+    out
+}
+
+/// One card: the reading, its least, average and most, and its past `rows` lines high.
+fn draw_chart(mut v: tui.View<Msg>, past: Vec<Option<u64>>, c: Series, columns: u64, rows: u64) {
+    let th = v.theme()
+    let recent = past.slice(sat_sub(past.len(), columns), past.len())
+    let (least, most, sum, count) = (std.u64.MAX, 0u64, 0u64, 0u64)
+    for p in recent { if p is .Some(n) { least = std.num.min(least, n); most = std.num.max(most, n); sum += n; count += 1 } }
+    // Percent and degrees fill the card at 100; the rest has no such limit, so its own peak does.
+    let fixed = c.unit is .Percent | .Celsius
+    let top = if fixed { 100 } else { std.num.max(most, 1) }
+    tui.kit.card(mut v, c.key, width: .Fill) { mut v =>
+        let now = unit_text(c.now, c.unit)
+        v.row(width: .Fill, height: .fixed(1), gap: 1) { mut v =>
+            put_cell(mut v, c.title, .Hug, th.title)
+            put_cell(mut v, c.about, .Fill, th.quiet)
+            put_cell(mut v, now, .Hug, if fixed { heat(th, c.now) } else { th.accent }, true)
+        }
+        put_cell(mut v, if count == 0 { "no readings yet" } else {
+            // A rate's least is nearly always zero, and would push its most off the card.
+            let low = if c.unit is .Rate { "" } else { "min ${unit_text(.Some(least), c.unit)}  " }
+            "${low}avg ${unit_text(.Some(sum / count), c.unit)}  max ${unit_text(.Some(most), c.unit)}"
+        }, .Fill, th.quiet)
+        let scaled_to: Vec<Option<u64>> = []
+        for p in recent { scaled_to.push(match p { .Some(n) => .Some(ratio(n, top) / 100), .None => .None }) }
+        let lines = chart(scaled_to, columns, rows)
+        // Each line has the colour of the load it stands for.
+        for r in 0..rows { put_cell(mut v, lines[r], .Fill, if fixed { heat(th, .Some((rows - 1 - r) * 100 / rows)) } else { th.accent }) }
+    }
+}
+
+/// As many charts as fit, from row `s.chosen` on.
+fn draw_graphs(mut v: tui.View<Msg>, mut s: Live, snap: Snapshot, width: u64, height: u64) {
+    let all = all_series(snap)
+    let across = std.num.clamp(width / 40, 1, 4)
+    let down = (all.len() + across - 1) / across
+    // Borders, two lines of text and at least three of chart; no taller than is easy to read.
+    let fit = std.num.clamp(height / 7, 1, std.num.max(down, 1))
+    let rows = std.num.clamp(sat_sub(height / fit, 4), 2, 12)
+    s.chosen = std.num.min(s.chosen, sat_sub(down, fit))
+    // Gaps between cards; borders and padding in each.
+    let columns = sat_sub(sat_sub(width, across - 1) / across, 4)
+    for r in s.chosen..std.num.min(s.chosen + fit, down) {
+        v.row(width: .Fill, height: .Hug, gap: 1) { mut v =>
+            for i in r * across..(r + 1) * across {
+                if i < all.len() { draw_chart(mut v, s.history.lookup(all[i].key) ?? [], all[i], columns, rows) }
+                else { v.col(width: .Fill) { _ => } }
             }
         }
     }
 }
 
-/// Load at the left and memory at the right, for as many devices as fit.
-fn draw_graphs(mut v: tui.View<Msg>, mut s: Live, snap: Snapshot, labels: Map<str, str>, width: u64, height: u64) {
-    let all = snap.devices.len()
-    // Borders, title and at least two lines each; no taller than is easy to read.
-    let fit = std.num.clamp(height / 5, 1, std.num.max(all, 1))
-    let rows = std.num.clamp(sat_sub(height / fit, 3), 2, 12)
-    s.chosen = std.num.min(s.chosen, sat_sub(all, fit))
-    // Two cards and the gap; borders, padding and the scale in each.
-    let columns = sat_sub(sat_sub(width, 1) / 2, 9)
-    for i in s.chosen..std.num.min(s.chosen + fit, all) {
-        let d = snap.devices[i]
-        let label = labels.lookup(d.id) ?? ""
-        v.row(width: .Fill, height: .Hug, gap: 1) { mut v =>
-            draw_chart(mut v, s, d.id, "$label load", d.util, d.name, columns, rows)
-            draw_chart(mut v, s, "${d.id} memory", if d.kind == "CPU" { "RAM" } else { "$label memory" }, mem_percent(d), "${mem_text(d)} GiB", columns, rows)
-        }
+/// Tables one under another, from line `s.chosen` on. `above` lines of `first` come before them.
+fn draw_tables(mut v: tui.View<Msg>, mut s: Live, tables: Vec<Table>, height: u64, above: u64, first: (mut tui.View<Msg>) -> ()) {
+    let lines = above
+    for t in tables { lines += 4 + std.num.max(t.rows.len(), 1) }
+    s.chosen = std.num.min(s.chosen, sat_sub(lines, height))
+    v.scroll("tables", width: .Fill, height: .fixed(height.to_u16()), offset_y: s.chosen.to_u32()) { mut v =>
+        first(mut v)
+        for t in tables { draw_table(mut v, t) }
     }
 }
 
@@ -387,6 +439,8 @@ fn draw_all(mut s: Live, mut v: tui.View<Msg>, reading: Option<Snapshot>) {
         if s.opts.top is .Some(n) { if n > 0 && tasks.len() > n { tasks = tasks.slice(0, n) } }
         // Status bar, tabs, the task card's borders and header, key hints.
         let taken = 6 + snap.notes.len()
+        // What the tabs without tasks have: all but the status bar, tabs and hints.
+        let room = std.num.max(sat_sub(height, 3 + snap.notes.len()), 1)
         match s.tab {
             0 => {
                 // Bars per core while they take little room, else one block per core.
@@ -409,27 +463,18 @@ fn draw_all(mut s: Live, mut v: tui.View<Msg>, reading: Option<Snapshot>) {
                 draw_table(mut v, compute_table(snap, labels), .Some(s.chosen))
                 if s.chosen < units.len() { draw_details(mut v, s, units[s.chosen], h) }
             },
-            2 => {
+            2 => draw_tables(mut v, mut s, [memory_table(snap, labels), module_table(h)], room, 3) { mut v =>
                 tui.kit.card(mut v, "host", width: .Fill) { mut v => draw_memory(mut v, h) }
-                draw_table(mut v, memory_table(snap, labels))
-                draw_table(mut v, module_table(h))
             },
-            3 => {
-                draw_table(mut v, power_table(snap, labels))
-                v.row(width: .Fill, height: .Hug, gap: 1) { mut v =>
-                    draw_table(mut v, rail_table(h))
-                    draw_table(mut v, zone_table(h))
-                }
-            },
-            5 => draw_graphs(mut v, mut s, snap, labels, width, sat_sub(height, 3 + snap.notes.len())),
-            6 => {
+            3 => draw_tables(mut v, mut s, [power_table(snap, labels), rail_table(h), zone_table(h), meter_table(h)], room, 0) { _ => },
+            5 => draw_graphs(mut v, mut s, snap, width, room),
+            6 => draw_tables(mut v, mut s, [net_table(h)], room, 3 + (h.details.len() + 1) / 2) { mut v =>
                 tui.kit.card(mut v, "computer", width: .Fill) { mut v =>
                     put_cell(mut v, clean(or_dash(h.cpu)), .Fill, th.title)
                     draw_pairs(mut v, h.details)
                 }
-                draw_table(mut v, disk_table(h))
-                draw_table(mut v, net_table(h))
             },
+            7 => draw_tables(mut v, mut s, [disk_table(h), smart_table(h), volume_table(h)], room, 0) { _ => },
             _ => {},
         }
         if listed {
@@ -445,14 +490,13 @@ fn draw_all(mut s: Live, mut v: tui.View<Msg>, reading: Option<Snapshot>) {
         for n in snap.notes { put_cell(mut v, " $n", .Fill, th.warn) }
         let last = std.num.min(s.scroll + s.page, tasks.len())
         v.row(width: .Fill, height: .fixed(1)) { mut v =>
-            let hints: Vec<tui.kit.KeyHint> = [tui.kit.KeyHint { key: "q", label: "quit" }, tui.kit.KeyHint { key: "1-7 Tab", label: "tabs" }]
+            let hints: Vec<tui.kit.KeyHint> = [tui.kit.KeyHint { key: "q", label: "quit" }, tui.kit.KeyHint { key: "1-8 Tab", label: "tabs" }]
             if listed {
                 hints.push(tui.kit.KeyHint { key: "c/m/g", label: "sort" })
                 hints.push(tui.kit.KeyHint { key: "Enter", label: "details" })
                 hints.push(tui.kit.KeyHint { key: "k", label: "end" })
             }
-            if s.tab == 5 { hints.push(tui.kit.KeyHint { key: "↑↓", label: "scroll" }) }
-            if s.tab == 1 { hints.push(tui.kit.KeyHint { key: "↑↓", label: "choose device" }) }
+            else { hints.push(tui.kit.KeyHint { key: "↑↓", label: if s.tab == 1 { "choose device" } else { "scroll" } }) }
             tui.kit.key_hints(mut v, "keys", hints)
             if !s.said.is_empty() { put_cell(mut v, "${s.said} ", .Hug, th.warn, true) }
             else if listed { put_cell(mut v, "$last of ${tasks.len()} tasks ", .Hug, th.quiet, true) }

@@ -2,10 +2,12 @@ namespace brainz
 
 const GIB: u64 = 1073741824
 
-/// Answers `nvidia-smi` like a machine with one busy GPU and one CUDA process.
+const NVME_SMART: str = "{\"smartctl\":{\"exit_status\":0},\"smart_status\":{\"passed\":true},\"nvme_smart_health_information_log\":{\"temperature\":44,\"percentage_used\":3,\"data_units_written\":2000,\"media_errors\":0},\"temperature\":{\"current\":44},\"power_cycle_count\":120,\"power_on_time\":{\"hours\":5000}}"
+
+/// Answers `smartctl` like a healthy NVMe disk, and `nvidia-smi` like a machine with one busy GPU and one CUDA process.
 layer FakeSmi: std.sys.Process {
     fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
-        let out = if cmd.args[0].starts_with("--query-gpu") {
+        let out = if cmd.args[0] == "--json" { NVME_SMART } else if cmd.args[0].starts_with("--query-gpu") {
             "GPU-aa, NVIDIA GeForce RTX 4090, 87, 20480, 24564, 71, 390.55, 450.00, 2610, 62, 10501, 617.42, 1, 4, 16\n"
         } else { "GPU-aa, 42, 18000\n" }
         std.sys.Output { status: std.sys.Exit.Code { code: 0 }, stdout: out, stderr: "" }
@@ -49,7 +51,7 @@ fn find(snap: Snapshot, id: str) -> Device {
 }
 
 test "one table covers CPU, NVIDIA, AMD, Intel and both NPU drivers" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, FakeSmi } {
+    provide { std.Unsafe, WinSys, std.sys.MemFs, std.sys.Clock.Test, FakeSmi } {
         fake_cpu(100, 100)?
         put("/usr/share/misc/pci.ids", "# c\n1002  AMD\n\t744c  Navi 31\n\t\t1002 0e3b  sub\n8086  Intel\n\t56a0  DG2 [Arc A770]\n\t7d1d  Meteor Lake NPU\n")?
         // Discrete AMD, plus a connector and a display-only chip that must not be listed.
@@ -107,6 +109,26 @@ test "one table covers CPU, NVIDIA, AMD, Intel and both NPU drivers" {
         put("/sys/block/nvme0n1/device/hwmon1/temp1_input", "41000\n")?
         put("/sys/block/nvme0n1/device/device/current_link_speed", "16.0 GT/s PCIe\n")?
         put("/sys/block/nvme0n1/device/device/current_link_width", "4\n")?
+        for part in [("nvme0n1p1", "EFI system"), ("nvme0n1p2", ""), ("nvme0n1p10", "")] {
+            put("/sys/block/nvme0n1/${part.0}/partition", "1\n")?
+            put("/sys/block/nvme0n1/${part.0}/size", "1048576\n")?
+            put("/sys/block/nvme0n1/${part.0}/uevent", if part.1.is_empty() { "PARTN=2\n" } else { "PARTN=1\nPARTNAME=${part.1}\n" })?
+        }
+        put("/sys/block/dm-0/size", "1048576\n")?
+        std.sys.Fs.make_dir_all("/dev/mapper")?
+        std.sys.Fs.symlink("../dm-0", "/dev/mapper/home")?
+        put("/proc/mounts", "proc /proc proc rw 0 0\n/dev/mapper/home /my\\040home ext4 rw 0 0\n/dev/nvme0n1p10 / btrfs rw 0 0\n/dev/nvme0n1p10 /again btrfs rw 0 0\n")?
+        put("/proc/swaps", "Filename\tType\n/dev/nvme0n1p2   partition 100 0 -2\n")?
+        put("/sys/class/hwmon/hwmon0/name", "nct6798\n")?
+        put("/sys/class/hwmon/hwmon0/temp2_input", "35500\n")?
+        put("/sys/class/hwmon/hwmon0/temp2_label", "SYSTIN\n")?
+        put("/sys/class/hwmon/hwmon0/fan1_input", "1200\n")?
+        put("/sys/class/hwmon/hwmon0/in0_input", "1088\n")?
+        put("/sys/class/power_supply/BAT0/type", "Battery\n")?
+        put("/sys/class/power_supply/BAT0/capacity", "87\n")?
+        put("/sys/class/power_supply/BAT0/status", "Discharging\n")?
+        put("/sys/class/power_supply/BAT0/energy_full", "45000000\n")?
+        put("/sys/class/power_supply/BAT0/energy_full_design", "50000000\n")?
         put("/sys/block/loop0/size", "2097152\n")?
         put("/sys/class/net/eth0/device/uevent", "DRIVER=igc\n")?
         put("/sys/class/net/eth0/speed", "2500\n")?
@@ -146,7 +168,14 @@ test "one table covers CPU, NVIDIA, AMD, Intel and both NPU drivers" {
         assert h.swap_used == GIB
         assert h.details.contains(("L1d cache", "96 KiB")) && h.details.contains(("L3 cache", "32 MiB"))
         assert h.disks.len() == 1 && h.nets.len() == 1
+        assert h.zones == [("nct6798 SYSTIN", 35)]
+        assert h.meters == [("nct6798 fan1", "1200 rpm"), ("nct6798 in0", "1.08 V"), ("BAT0 charge", "87%, Discharging"), ("BAT0 capacity left", "90% of new")]
+        assert h.volumes.len() == 4
+        assert h.volumes[0].place == "(EFI system)" && h.volumes[1].place == "swap" && h.volumes[0].bytes == GIB / 2
+        assert h.volumes[2].id == "nvme0n1p10" && h.volumes[2].place == "/" && h.volumes[2].fs == "btrfs"
+        assert h.volumes[3].id == "dm-0" && h.volumes[3].place == "/my home" && (h.volumes[3].free is .None)
         let disk = h.disks[0]
+        assert disk.smart.passed == .Some(true) && disk.smart.written == .Some(1024000000) && disk.smart.errors == .Some(0)
         assert disk.name == "Fast SSD" && disk.kind == "NVMe gen4 x4" && disk.bytes == GIB && disk.temp_c == .Some(41)
         assert disk.read == .Some(1024000) && disk.written == .Some(0)
         assert h.nets[0].name == "igc" && h.nets[0].mbps == .Some(2500) && h.nets[0].down == .Some(2500000)
@@ -193,7 +222,7 @@ test "one table covers CPU, NVIDIA, AMD, Intel and both NPU drivers" {
 }
 
 test "an empty /proc and /sys is not a crash" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test } {
+    provide { std.Unsafe, WinSys, std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test } {
         let s = Sampler.new()
         let snap = s.sample_linux()
         assert snap.devices.len() == 1
@@ -209,6 +238,14 @@ test "fdinfo nanoseconds and engine capacity" {
     assert c.engines[0].3 == 2
     assert c.mem == 1048576
     assert parse_fdinfo("pos:\t0\n") is .None
+}
+
+test "SMART of a failing hard disk, of one out of reach and of nonsense" {
+    let bad = parse_smart("{\"logical_block_size\":512,\"smart_status\":{\"passed\":false},\"ata_smart_attributes\":{\"revision\":1,\"table\":[{\"id\":5,\"name\":\"Reallocated_Sector_Ct\",\"raw\":{\"value\":8,\"string\":\"8\"}},{\"id\":9,\"name\":\"Power_On_Hours\",\"raw\":{\"value\":7,\"string\":\"7\"}},{\"id\":197,\"name\":\"Current_Pending_Sector\",\"raw\":{\"value\":2,\"string\":\"2\"}},{\"id\":241,\"name\":\"Total_LBAs_Written\",\"raw\":{\"value\":1000,\"string\":\"1000\"}}]},\"power_on_time\":{\"hours\":40000}}")
+    assert bad.passed == .Some(false) && bad.errors == .Some(10) && bad.written == .Some(512000) && bad.hours == .Some(40000) && (bad.wear is .None)
+    let far = parse_smart("{\"smartctl\":{\"messages\":[{\"string\":\"Smartctl open device: /dev/sda failed: Permission denied\",\"severity\":\"error\"}],\"exit_status\":2}}")
+    assert (far.passed is .None) && far.note == "needs root"
+    assert parse_smart("not json").note == "smartctl gave no answer"
 }
 
 test "nvidia-smi columns it cannot fill" {
@@ -255,6 +292,11 @@ compute	0x00000000_0x0000a1b2	128	16384	512	2520	f32 f16 f64
 compute	Radeon (TM) 860M	8	512	0	3000	f32 f16
 sys	BIOS	ACME 1.2
 disk	0	ACME Fast	NVMe	${GIB}
+part	0	1	EFI	${GIB}
+part	0	2		${8 * GIB}
+volume	0.2	C:	Windows	NTFS	${8 * GIB}	${3 * GIB}
+volume	E:	E:		exFAT	${GIB}	${GIB}
+meter	Battery charge	87%, in use
 disk read	0 C: D:	5000000
 disk read	_Total	5000000
 net speed	Intel[R] Wi-Fi 6E	1200000000
@@ -282,6 +324,9 @@ end
     assert snap.host.ram_used == 4 * GIB
     assert snap.host.details == [("BIOS", "ACME 1.2")]
     assert snap.host.disks.len() == 1 && snap.host.disks[0].read == .Some(5000000) && snap.host.disks[0].bytes == GIB
+    let v = volume_table(snap.host).rows
+    assert v.len() == 3 && v[0][1] == "(EFI)" && v[1][1] == "C: Windows" && v[1][5] == "3.0 GiB" && v[1][6] == "63%" && v[2][0] == "E:"
+    assert snap.host.meters == [("Battery charge", "87%, in use")]
     assert snap.host.nets[0].mbps == .Some(1200) && snap.host.nets[0].down == .Some(2500)
     assert snap.devices.len() == 4
     assert snap.devices[0].util == .Some(12) && snap.devices[0].mhz == .Some(3800)

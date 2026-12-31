@@ -131,7 +131,7 @@ brainz --once           # one reading as text
 brainz -d gpu -s gpu    # tasks on GPUs
 brainz -n python -u ana # by name and user</span></pre></div>
     <div><h3><span lang="es">Teclas</span><span lang="en">Keys</span></h3>
-      <p><span lang="es"><code>1</code> a <code>7</code> o Tab cambian de pestaña. <code>c</code>, <code>m</code> y <code>g</code> ordenan por CPU, RAM y memoria de GPU. Las flechas eligen tareas o dispositivos. Intro muestra los detalles de una tarea y <code>k</code> la termina, tras preguntar. <code>q</code> sale.</span><span lang="en"><code>1</code> to <code>7</code> or Tab switch tabs. <code>c</code>, <code>m</code> and <code>g</code> sort by CPU, RAM and GPU memory. The arrows choose tasks or devices. Enter shows a task’s details and <code>k</code> ends it, after asking. <code>q</code> quits.</span></p>
+      <p><span lang="es"><code>1</code> a <code>8</code> o Tab cambian de pestaña. <code>c</code>, <code>m</code> y <code>g</code> ordenan por CPU, RAM y memoria de GPU. Las flechas eligen tareas o dispositivos. Intro muestra los detalles de una tarea y <code>k</code> la termina, tras preguntar. <code>q</code> sale.</span><span lang="en"><code>1</code> to <code>8</code> or Tab switch tabs. <code>c</code>, <code>m</code> and <code>g</code> sort by CPU, RAM and GPU memory. The arrows choose tasks or devices. Enter shows a task’s details and <code>k</code> ends it, after asking. <code>q</code> quits.</span></p>
       <p style="margin-top:12px"><span lang="es">Comprueba la descarga con <a href="https://github.com/AjRoAs/brainz/releases/latest/download/SHA256SUMS">SHA256SUMS</a>.</span><span lang="en">Check your download against <a href="https://github.com/AjRoAs/brainz/releases/latest/download/SHA256SUMS">SHA256SUMS</a>.</span></p></div>
   </div>
 </section>
@@ -144,6 +144,7 @@ brainz -n python -u ana # by name and user</span></pre></div>
     <tr><th><span lang="es">CPU, RAM y tareas</span><span lang="en">CPU, RAM and tasks</span></th><td><span lang="es"><code>/proc</code>, hwmon y RAPL</span><span lang="en"><code>/proc</code>, hwmon and RAPL</span></td><td><span lang="es"><code>ntdll</code>, <code>kernel32</code> y contadores del sistema</span><span lang="en"><code>ntdll</code>, <code>kernel32</code> and system counters</span></td></tr>
     <tr><th><span lang="es">GPU NVIDIA</span><span lang="en">NVIDIA GPU</span></th><td><code>nvidia-smi</code></td><td><span lang="es"><code>nvidia-smi</code> y Direct3D</span><span lang="en"><code>nvidia-smi</code> and Direct3D</span></td></tr>
     <tr><th><span lang="es">GPU AMD e Intel</span><span lang="en">AMD and Intel GPU</span></th><td><span lang="es">sysfs y <code>fdinfo</code></span><span lang="en">sysfs and <code>fdinfo</code></span></td><td><span lang="es">Direct3D y contadores de GPU</span><span lang="en">Direct3D and GPU counters</span></td></tr>
+    <tr><th><span lang="es">Discos y particiones</span><span lang="en">Disks and partitions</span></th><td><span lang="es"><code>/sys</code>; salud, <code>smartctl</code> como root</span><span lang="en"><code>/sys</code>; health, <code>smartctl</code> as root</span></td><td><span lang="es"><code>kernel32</code>; salud, <code>smartctl</code> como administrador</span><span lang="en"><code>kernel32</code>; health, <code>smartctl</code> as administrator</span></td></tr>
     <tr><th>NPU</th><td><span lang="es"><code>intel_vpu</code> y <code>amdxdna</code></span><span lang="en"><code>intel_vpu</code> and <code>amdxdna</code></span></td><td><span lang="es">Direct3D y contadores de GPU</span><span lang="en">Direct3D and GPU counters</span></td></tr>
     <tr><th><span lang="es">Cómputo</span><span lang="en">Compute</span></th><td><span lang="es">No disponible</span><span lang="en">Not available</span></td><td>OpenCL</td></tr>
     </tbody>
@@ -176,7 +177,7 @@ const heat=n=>n>=85?'var(--hot)':n>=60?'var(--warn)':'var(--ok)';
 const bar=n=>`<div class="bar"><i style="width:${n}%;background:${heat(n)}"></i></div>`;
 const meter=(l,n,t='')=>`<div class="m"><span>${l}</span>${bar(n)}<span style="color:${heat(n)}">${n}%</span><span>${t}</span></div>`;
 const table=(title,heads,rows,left=2)=>`<div class="box"><table><caption>${title}</caption><tr>${heads.map((h,i)=>`<th${i<left?' class="l"':''}>${h}</th>`).join('')}</tr>${rows.map(r=>`<tr>${r.map((c,i)=>`<td${i<left?' class="l"':''}>${c}</td>`).join('')}</tr>`).join('')}</table></div>`;
-const names=['1 Overview','2 Compute','3 Memory','4 Power','5 Tasks','6 Graphs','7 System'];
+const names=['1 Overview','2 Compute','3 Memory','4 Power','5 Tasks','6 Graphs','7 System','8 Disks'];
 let tab=0,pick=2,tick=0;
 const cores=[62,18,44,9,71,33,12,88,27,5,40,16,52,21,8,36];
 const load={CPU0:34,GPU0:6,NPU0:41,GPU1:87};
@@ -207,12 +208,15 @@ const views=[
  ()=>memory()+table('memory by device',['DEV','NAME','MEMORY','USED GiB','TOTAL','FREE'],[['CPU0',dev[0][1],'system','14.2','31.2','17.0'],['GPU0',dev[1][1],'dedicated','0.3','0.4','0.1'],['GPU0',dev[1][1],'shared','0.8','15.6','14.8'],['NPU0',dev[2][1],'shared','0.9','15.6','14.7'],['GPU1',dev[3][1],'dedicated','18.6','24.0','5.4']])
    +table('RAM modules',['SLOT','TYPE','GiB','MT/s','RATED'],[['DIMM A2','DDR5','16.0',5600,5600],['DIMM B2','DDR5','16.0',5600,5600]],1),
  ()=>table('heat and power',['DEV','NAME','TEMP','POWER','FAN'],dev.map((d,i)=>[d[0],d[1],d[3],d[4],i===3?'62%':'-']))
-   +table('power meters',['METER','POWER'],[['Apu Power','46.3W'],['CPU Power','38.1W'],['GPU Power','4.2W'],['NPU Power','2.1W']],1),
+   +table('power meters',['METER','POWER'],[['Apu Power','46.3W'],['CPU Power','38.1W'],['GPU Power','4.2W'],['NPU Power','2.1W']],1)
+   +table('fans, voltages and batteries',['SENSOR','READING'],[['nct6799 CPU Fan','1240 RPM'],['nct6799 Vcore','1.11 V']],1),
  taskTable,
  ()=>`<div class="two">${dev.map(d=>chart(d[0]+' load',past[d[0]])+chart(d[0]==='CPU0'?'RAM':d[0]+' memory',past[d[0]].map(()=>Math.round(100*d[2].split('/')[0]/d[2].split('/')[1])))).join('')}</div>`,
  ()=>`<div class="box"><h3>${dev[0][1]}</h3><div class="two">${[['L1 cache','512 KiB'],['L2 cache','8 MiB'],['L3 cache','16 MiB'],['CPU socket','AM5'],['RAM slots','2 of 4 in use'],['Instructions','sse4_2 avx avx2 avx512f']].map(r=>`<div class="kv"><span>${r[0]}</span>${r[1]}</div>`).join('')}</div></div>`
-   +table('disks',['DISK','MODEL','TYPE','GiB','TEMP','READ','WRITTEN'],[['nvme0n1','Samsung SSD 990 PRO 2TB','NVMe gen4 x4','1863.0','44C','212.4 MB/s','8.1 MB/s']])
-   +table('network',['NET','ADAPTER','LINK','RECEIVED','SENT'],[['eth0','Ethernet Controller I225-V','2500Mb/s','3.2 MB/s','140.5 kB/s']])];
+   +table('network',['NET','ADAPTER','LINK','RECEIVED','SENT'],[['eth0','Ethernet Controller I225-V','2500Mb/s','3.2 MB/s','140.5 kB/s']]),
+ ()=>table('disks',['DISK','MODEL','TYPE','GiB','TEMP','READ','WRITTEN'],[['nvme0n1','Samsung SSD 990 PRO 2TB','NVMe gen4 x4','1863.0','44C','212.4 MB/s','8.1 MB/s']])
+   +table('disk health (SMART)',['DISK','HEALTH','HOURS ON','STARTS','WEAR','WRITTEN','ERRORS'],[['nvme0n1','good',5210,412,'3%','28.4 TiB',0]],1)
+   +table('partitions',['PART','MOUNTED','TYPE','SIZE','USED','FREE','USE'],[['nvme0n1p1','/boot/efi','vfat','512 MiB','36 MiB','475 MiB','8%'],['nvme0n1p2','/','ext4','1862.5 GiB','702.1 GiB','1065.8 GiB','40%']],3)];
 $('tabs').innerHTML=names.map((n,i)=>`<button role="tab" id="t${i}" aria-controls="view" data-t="${i}">${n}</button>`).join('');
 const draw=()=>{
   const focused=document.activeElement?.id;

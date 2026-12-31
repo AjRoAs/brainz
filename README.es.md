@@ -30,17 +30,18 @@ brainz -p 42 -p 43      # por PID
 brainz -t 0 -s mem      # todas las tareas, por RAM
 ```
 
-Pestañas, con `1` a `7`, Tab o las flechas izquierda y derecha:
+Pestañas, con `1` a `8`, Tab o las flechas izquierda y derecha:
 
 | Pestaña | Contenido |
 |---|---|
 | Overview | RAM, núcleos, dispositivos y tareas |
 | Compute | unidades de cómputo, shaders, núcleos tensor, TFLOPS f32 y formatos (f32, f16, f64); con ↑ y ↓ se elige un dispositivo y se ven su driver, enlace PCIe, bus y ancho de banda de memoria, cachés... |
 | Memory | por dispositivo: dedicada o compartida, usada, total, libre y reloj; módulos de RAM con su velocidad |
-| Power | temperatura y vatios por dispositivo, medidores del procesador y sensores del sistema |
+| Power | temperatura y vatios por dispositivo, medidores del procesador y todos los sensores que publica el sistema: temperaturas, ventiladores, voltajes y baterías |
 | Tasks | solo las tareas |
-| Graphs | carga y memoria de cada dispositivo en el tiempo, una columna por lectura; ↑ y ↓ si no caben todos |
-| System | cachés, juegos de instrucciones, BIOS y ranuras de RAM; discos y adaptadores de red con su tipo, velocidad y tráfico |
+| Graphs | carga, memoria, temperatura, potencia y reloj de cada dispositivo, y tráfico de red y discos, en el tiempo, con su media y su máximo; una columna por lectura, ↑ y ↓ si no caben todos |
+| System | cachés, juegos de instrucciones, BIOS y ranuras de RAM; adaptadores de red con su velocidad y tráfico |
+| Disks | tipo, temperatura y tráfico; salud (SMART): horas de uso, desgaste, datos escritos y errores; particiones con su espacio libre |
 
 Teclas: `c`, `m` y `g` ordenan por CPU, RAM y memoria de GPU; las flechas arriba y abajo, RePág, AvPág, Inicio,
 Fin y la rueda del ratón eligen una tarea; `q` o Ctrl-C salen. Las barras pasan a amarillo
@@ -61,6 +62,7 @@ En la columna CPU de las tareas, 100% es un núcleo completo.
 |---|---|
 | CPU, RAM y tareas | `/proc`, hwmon, RAPL (la potencia necesita root) |
 | Cachés, discos y red | `/sys`; BIOS y ranuras de RAM, la tabla SMBIOS (las ranuras necesitan root) |
+| Particiones y sensores | `/sys`, `/proc/mounts` y `statvfs`; hwmon, zonas térmicas y baterías |
 | GPU NVIDIA | `nvidia-smi`, que instala el driver |
 | GPU AMD | sysfs de `amdgpu`; no necesita ROCm |
 | GPU Intel | sysfs y `fdinfo` de `i915`/`xe` |
@@ -71,7 +73,8 @@ En la columna CPU de las tareas, 100% es un núcleo completo.
 |---|---|
 | CPU, RAM y tareas | `ntdll` y `kernel32`; el usuario de cada tarea, `wtsapi32` |
 | Placa, BIOS, cachés y módulos de RAM | tabla SMBIOS del firmware |
-| Discos y red | el driver del disco y los contadores "PhysicalDisk" y "Network Interface"; sin temperatura de los discos |
+| Discos y red | el driver del disco y los contadores "PhysicalDisk" y "Network Interface" |
+| Particiones y batería | `kernel32` |
 | GPU y NPU | Direct3D (`gdi32`) y los contadores del Administrador de tareas (`pdh`) |
 | Driver y enlace PCIe | administrador de dispositivos (`cfgmgr32`) |
 | Vatios y temperatura del sistema | contadores "Energy Meter" y "Thermal Zone", si el equipo los tiene |
@@ -80,6 +83,11 @@ En la columna CPU de las tareas, 100% es un núcleo completo.
 
 En Windows la vista aparece enseguida y se completa en unos segundos: Windows tarda más de uno en
 abrir sus contadores, y OpenCL carga los drivers de todas las GPU.
+
+La salud de los discos necesita [smartmontools](https://www.smartmontools.org) instalado, y root en
+Linux o una terminal de administrador en Windows. Se lee cada 5 minutos, sin despertar a los discos
+que duermen. En Windows, la temperatura de los discos también sale de ahí, y no hay ventiladores ni
+voltajes: Windows no los da sin un driver propio.
 
 Cómo leer los datos:
 

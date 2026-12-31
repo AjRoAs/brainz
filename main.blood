@@ -279,9 +279,42 @@ fn disk_table(h: Host) -> Table {
     out
 }
 
+fn smart_table(h: Host) -> Table {
+    let out = Table { title: "disk health (SMART)", heads: [("DISK", 8), ("HEALTH", 7), ("HOURS ON", 8), ("STARTS", 7), ("WEAR", 4), ("WRITTEN", 11), ("ERRORS", 6), ("NOTE", 0)] }
+    for d in h.disks {
+        if d.kind == "virtual" { continue }
+        let s = d.smart
+        out.rows.push([
+            d.id.clone(), match s.passed { .Some(ok) => if ok { "good" } else { "FAILING" }, .None => "-" }, show(s.hours, ""), show(s.starts, ""),
+            show(s.wear, "%"), if s.written is .Some(n) { size_text(n) } else { "-" }, show(s.errors, ""), s.note.clone(),
+        ])
+    }
+    out
+}
+
+fn volume_table(h: Host) -> Table {
+    let out = Table { title: "partitions", heads: [("PART", 10), ("MOUNTED", 0), ("TYPE", 8), ("SIZE", 10), ("USED", 10), ("FREE", 10), ("USE", 4)] }
+    for v in h.volumes {
+        let use_pct: Option<u64> = .None
+        // Like `df`: of what ordinary users can fill.
+        if v.used is .Some(u) { if v.free is .Some(f) { if u + f > 0 { use_pct = .Some((ratio(u, u + f) + 99) / 100) } } }
+        out.rows.push([
+            v.id.clone(), or_dash(v.place), or_dash(v.fs), or_dash(size_text(v.bytes)), if v.used is .Some(u) { size_text(u) } else { "-" },
+            if v.free is .Some(f) { size_text(f) } else { "-" }, show(use_pct, "%"),
+        ])
+    }
+    out
+}
+
 fn net_table(h: Host) -> Table {
     let out = Table { title: "network", heads: [("NET", 10), ("ADAPTER", 0), ("LINK", 10), ("RECEIVED", 10), ("SENT", 10)] }
     for n in h.nets { out.rows.push([n.id.clone(), or_dash(n.name), show(n.mbps, "Mb/s"), rate_text(n.down), rate_text(n.up)]) }
+    out
+}
+
+fn meter_table(h: Host) -> Table {
+    let out = Table { title: "fans, voltages and batteries", heads: [("SENSOR", 0), ("READING", 18)] }
+    for m in h.meters { out.rows.push([m.0.clone(), m.1.clone()]) }
     out
 }
 
@@ -317,7 +350,7 @@ pub fn render(snap: Snapshot, opts: Cli) -> str {
         out.push("${or_dash(d.fan)}\n")
     }
 
-    let tables = [memory_table(snap, labels), module_table(snap.host), compute_table(snap, labels), rail_table(snap.host), zone_table(snap.host), host_table(snap.host), disk_table(snap.host), net_table(snap.host)]
+    let tables = [memory_table(snap, labels), module_table(snap.host), compute_table(snap, labels), rail_table(snap.host), zone_table(snap.host), meter_table(snap.host), host_table(snap.host), disk_table(snap.host), smart_table(snap.host), volume_table(snap.host), net_table(snap.host)]
     for t in tables { put_table(mut out, t) }
 
     let picked = pick_tasks(snap, labels, opts, opts.sort ?? .Cpu)

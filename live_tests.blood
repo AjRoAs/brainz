@@ -64,7 +64,7 @@ test "the live view fills any terminal, sorts, scrolls and quits" {
         assert app.contains("9.8.7") && s.chosen == 1
 
         // Every tab draws at the smallest size, by number (50 is `2`) and by arrow.
-        for tab in [(50u32, "TFLOPS"), (51, "RAM modules"), (52, "power meters"), (53, "17 of 40 tasks"), (54, "GPU0 memory"), (55, "Fast SSD")] {
+        for tab in [(50u32, "TFLOPS"), (51, "RAM modules"), (52, "power meters"), (53, "17 of 40 tasks"), (54, "GPU0 memory"), (55, "network"), (56, "Fast SSD")] {
             let _ = press(mut s, tab.0)
             app.draw { mut v => draw(mut s, mut v) }
             assert app.contains(tab.1)
@@ -73,7 +73,7 @@ test "the live view fills any terminal, sorts, scrolls and quits" {
         let _ = press(mut s, terminal.KEY_RIGHT)
         assert s.tab == 0
         let _ = press(mut s, terminal.KEY_LEFT)
-        assert s.tab == 6
+        assert s.tab == 7
         let _ = press(mut s, '1')
 
         let _ = press(mut s, 'm')

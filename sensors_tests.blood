@@ -390,11 +390,14 @@ test "a real process shows its facts and ends" {
         let pid = child.pid().to_u64()
         let born = if windows { w.born(pid) } else { born_linux(pid) }
         let t = Task { pid, born: born ?? 0, name: "child" }
-        let facts = task_facts(mut w, t)
-        assert facts.contains(("Threads", "1")) || windows
+        // A child that has only just started has no command line yet.
         let command = ""
-        for f in facts { if f.0 == "Command" { command = f.1.clone() } }
+        let give_up = std.sys.Clock.now() + 5000000000
+        while command.is_empty() && std.sys.Clock.now() < give_up {
+            for f in task_facts(mut w, t) { if f.0 == "Command" { command = f.1.clone() } }
+        }
         assert command.contains("60")
+        assert task_facts(mut w, t).contains(("Threads", "1")) || windows
         assert end_task(mut w, Task { born: t.born + 1, ..t.clone() }, true).contains("already ended")
         assert end_task(mut w, t, true) == "ended $pid child"
         assert child.wait_within(5000000000)? is .Some(_)

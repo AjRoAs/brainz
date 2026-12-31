@@ -93,7 +93,7 @@ pub fn parse_windows(text: str, mut snap: Snapshot) {
             "compute" => compute.push(c),
             "detail" => details.push(c),
             "sys" => note(mut host.details, c[1], c[2]),
-            "disk" => host.disks.push(Disk { id: c[1].clone(), name: c[2].clone(), kind: c[3].clone(), bytes: number(c[4]) ?? 0 }),
+            "disk" => host.disks.push(Disk { id: c[1].clone(), name: c[2].clone(), kind: c[3].clone(), bytes: number(c[4]) ?? 0, facts: if c[5].is_empty() { [] } else { [("Firmware", c[5].clone())] } }),
             // `0 C: D:`
             // Disk and partition number say which is which; a drive on several disks has none.
             "part" => host.volumes.push(Volume { id: "${c[1]}.${c[2]}", place: if c[3].is_empty() { "" } else { "(${c[3]})" }, bytes: number(c[4]) ?? 0 }),
@@ -214,7 +214,7 @@ pub fn parse_windows(text: str, mut snap: Snapshot) {
 
 struct Reader { win: Win = Win {}, sampler: Sampler = Sampler.new(), counters: Counters = Counters {}, fixed: str = "" }
 
-fn Reader.next(mut r: Reader) -> Snapshot needs { WinSys, std.sys.Process, std.sys.Clock } {
+fn Reader.next(mut r: Reader) -> Snapshot needs { WinSys, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     r.sampler.tick()
     let rows = r.fixed.clone()
     r.win.adapter_rows(mut rows)
@@ -223,7 +223,7 @@ fn Reader.next(mut r: Reader) -> Snapshot needs { WinSys, std.sys.Process, std.s
     let snap = Snapshot {}
     read_nvidia(mut snap)
     parse_windows(rows, mut snap)
-    r.sampler.read_smart(mut snap.host)
+    r.sampler.read_smart(mut r.win, mut snap.host)
     snap
 }
 
@@ -239,7 +239,7 @@ fn drain(mut child: std.sys.IoChild, mut into: std.bytes.Bytes, wait_ns: u64) ->
 }
 
 /// With `early`, first emits what is quick to read, so there is something to look at.
-fn watch_windows(pause: std.time.Duration, early: bool, emit: |move Snapshot| -> bool) needs { WinSys, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+fn watch_windows(pause: std.time.Duration, early: bool, emit: |move Snapshot| -> bool) needs { WinSys, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     let cmd = std.sys.command(std.sys.Process.self_path() ?? "")
     cmd.args = ["--compute-rows"]
     let spawned = try std.sys.spawn_io(cmd, std.sys.SpawnOptions {
@@ -255,7 +255,7 @@ fn watch_windows(pause: std.time.Duration, early: bool, emit: |move Snapshot| ->
     }
 }
 
-fn follow_windows(pause: std.time.Duration, early: bool, emit: |move Snapshot| -> bool, compute: |mut std.bytes.Bytes, u64| -> bool) needs { WinSys, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+fn follow_windows(pause: std.time.Duration, early: bool, emit: |move Snapshot| -> bool, compute: |mut std.bytes.Bytes, u64| -> bool) needs { WinSys, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     let r = Reader {}
     r.fixed = r.win.fixed_rows()
     let first = r.next()

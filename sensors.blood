@@ -78,6 +78,8 @@ pub struct Disk {
     pub read: Option<u64> = .None,
     pub written: Option<u64> = .None,
     pub smart: Smart = Smart {},
+    /// Whatever else is known, as label and value.
+    pub facts: Vec<(str, str)> = [],
 }
 
 /// What a disk says of its own health.
@@ -85,7 +87,7 @@ pub struct Smart {
     pub passed: Option<bool> = .None,
     pub hours: Option<u64> = .None,
     pub starts: Option<u64> = .None,
-    /// Percent of its rated life used; can pass 100. Only NVMe has a standard figure.
+    /// Percent of its rated life used; can pass 100.
     pub wear: Option<u64> = .None,
     pub written: Option<u64> = .None,
     /// Sectors remapped, pending or lost; on NVMe, data errors.
@@ -93,6 +95,8 @@ pub struct Smart {
     pub temp_c: Option<u64> = .None,
     /// Why there is no more, or what is wrong.
     pub note: str = "",
+    /// The other figures, as label and value.
+    pub facts: Vec<(str, str)> = [],
 }
 
 /// A partition, or a file system made from some.
@@ -180,6 +184,7 @@ pub struct Sampler {
     /// The last SMART answers, by disk, and when they came.
     smart: Map<str, Smart>,
     smart_ns: u64,
+    win: Win = Win {},
 }
 
 pub fn Sampler.new() -> Sampler {
@@ -379,6 +384,13 @@ fn read_io(mut s: Sampler, mut host: Host) needs { std.sys.Fs } {
             disk.read = s.per_second("disk $id read", n[2] * 512)
             disk.written = s.per_second("disk $id written", n[6] * 512)
         }
+        if n.len() > 9 { if s.busy_ns("disk $id busy", n[9] * 1000000) is .Some(b) { note(mut disk.facts, "Busy", "${b / 100}%") } }
+        // SATA disks call it `rev`.
+        note(mut disk.facts, "Firmware", read("$dir/device/${if nvme { "firmware_rev" } else { "rev" }}"))
+        let sector = read("$dir/queue/logical_block_size")
+        if !sector.is_empty() { note(mut disk.facts, "Sector", "$sector bytes, ${read("$dir/queue/physical_block_size")} inside") }
+        let scheduler = read("$dir/queue/scheduler") // `none [mq-deadline] kyber`
+        if scheduler.contains("[") { note(mut disk.facts, "Scheduler", scheduler.split("[")[1].split("]")[0]) }
         host.disks.push(move disk)
     }
     for id in list("/sys/class/net") {
@@ -448,82 +460,6 @@ fn read_volumes(mut host: Host) needs { WinSys, std.sys.Fs } {
     }
 }
 
-/// The number at `path` in JSON text, such as `["temperature", "current"]`.
-fn json_num(text: str, path: Vec<str>) -> Option<u64> {
-    try { .Some(json_at(std.json.Cursor.new(text), path, 0)?) } catch { std.json.Bad { .. } => .None }
-}
-
-fn json_at(c: std.json.Cursor, path: Vec<str>, i: u64) -> u64 fails { std.json.Bad } {
-    if i == path.len() { c.as_u64()? } else { json_at(c.field(path[i])?, path, i + 1)? }
-}
-
-/// Reads `smartctl --json`.
-pub fn parse_smart(text: str) -> Smart {
-    let out = Smart {
-        passed: try { .Some(std.json.Cursor.new(text).field("smart_status")?.field("passed")?.as_bool()?) } catch { std.json.Bad { .. } => .None },
-        hours: json_num(text, ["power_on_time", "hours"]), starts: json_num(text, ["power_cycle_count"]),
-        temp_c: json_num(text, ["temperature", "current"]),
-    }
-    let nvme = "nvme_smart_health_information_log"
-    out.wear = json_num(text, [nvme.clone(), "percentage_used"])
-    out.errors = json_num(text, [nvme.clone(), "media_errors"])
-    // Units of 1000 sectors of 512 bytes, whatever the disk's own are.
-    if json_num(text, [nvme.clone(), "data_units_written"]) is .Some(n) { out.written = .Some(n * 512000) }
-    let sector = json_num(text, ["logical_block_size"]) ?? 512
-    try {
-        let table = std.json.Cursor.new(text).field("ata_smart_attributes")?.field("table")?
-        while table.next_elem()? is .Some(row) {
-            let raw = row.field("raw")?.field("value")?.as_u64()?
-            match row.field("id")?.as_u64()? {
-                5 | 197 | 198 => out.errors = .Some((out.errors ?? 0) + raw),
-                // Other makers count this in units of their own, under other names.
-                241 => if row.field("name")?.as_str()? == "Total_LBAs_Written" { out.written = .Some(raw * sector) },
-                _ => {},
-            }
-        }
-    } catch { std.json.Bad { .. } => {} } // NVMe has no such table
-    if out.passed is .None {
-        try { out.note = std.json.Cursor.new(text).field("smartctl")?.field("messages")?.index(0)?.field("string")?.as_str()? }
-        catch { std.json.Bad { .. } => out.note = "smartctl gave no answer" }
-        if out.note.contains("Permission denied") { out.note = "needs root" }
-    }
-    out
-}
-
-fn smartctl(device: str) -> Smart needs { std.sys.Process } {
-    for program in ["smartctl", if std.os.target() is .Windows { "C:\\Program Files\\smartmontools\\bin\\smartctl.exe" } else { "/usr/sbin/smartctl" }] {
-        let cmd = std.sys.command(program)
-        // Without waking a disk that sleeps.
-        cmd.args = ["--json", "-i", "-H", "-A", "-n", "standby", device.clone()]
-        cmd.timeout_ns = 5000000000
-        // Its status is a set of warnings, not a failure.
-        let text = try { std.sys.Process.run_status(cmd)?.stdout } catch {
-            std.sys.IoError { kind, .. } => {
-                if kind is .NotFound | .Denied { continue }
-                return Smart { note: "smartctl did not answer" }
-            },
-        }
-        return parse_smart(text)
-    }
-    Smart { note: "install smartmontools" }
-}
-
-/// Health changes slowly and asking takes a process per disk: every five minutes will do.
-fn Sampler.read_smart(mut s: Sampler, mut host: Host) needs { std.sys.Process } {
-    let due = s.smart_ns == 0 || sat_sub(s.now_ns, s.smart_ns) > 300000000000
-    if due { s.smart_ns = std.num.max(s.now_ns, 1) }
-    for d in mut host.disks {
-        if d.kind == "virtual" { continue }
-        if due || !s.smart.contains(d.id) {
-            let new = smartctl(if std.os.target() is .Windows { "/dev/pd${d.id}" } else { "/dev/${d.id}" })
-            // A sleeping disk keeps what it said when awake.
-            if (new.passed is .Some(_)) || !s.smart.contains(d.id) { s.smart.insert(d.id.clone(), new) }
-        }
-        d.smart = s.smart.lookup(d.id) ?? Smart {}
-        d.temp_c = or(d.temp_c, d.smart.temp_c)
-    }
-}
-
 /// Thousandths with two decimals: 12096 is `12.09`.
 fn hundredths_of(n: u64) -> str { "${n / 1000}.${n % 1000 / 100}${n % 100 / 10}" }
 
@@ -571,7 +507,7 @@ fn read_sensors(mut s: Sampler, mut host: Host) needs { std.sys.Fs } {
     }
 }
 
-fn read_host(mut s: Sampler, mut snap: Snapshot) needs { WinSys, std.sys.Fs, std.sys.Process } {
+fn read_host(mut s: Sampler, mut snap: Snapshot) needs { WinSys, std.sys.Fs } {
     let info = read("/proc/cpuinfo")
     let mhz: u64 = 0
     for line in info.lines() {
@@ -623,7 +559,12 @@ fn read_host(mut s: Sampler, mut snap: Snapshot) needs { WinSys, std.sys.Fs, std
     read_sensors(mut s, mut host)
     read_io(mut s, mut host)
     read_volumes(mut host)
-    s.read_smart(mut host)
+    let win = std.mem.replace(mut s.win, Win {})
+    s.read_smart(mut win, mut host)
+    s.win = win
+    if number(read("/proc/uptime").split(".")[0]) is .Some(n) { note(mut host.details, "Running for", age_text(n)) }
+    let load = read("/proc/loadavg").split(" ") // over 1, 5 and 15 minutes, then tasks
+    if load.len() > 3 { note(mut host.details, "Average load", "${load[0]} ${load[1]} ${load[2]}") }
 
     snap.devices.push(Device {
         kind: "CPU", id: "cpu", name: host.cpu.clone(), util, temp_c: temp, watts: scaled(watts, 1000),

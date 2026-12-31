@@ -1,0 +1,193 @@
+/// Asks each disk about its own health, with no other program: ioctls on Linux, the disk driver on Windows.
+namespace brainz
+
+/// A temperature in kelvin; 0 means there is none.
+fn celsius(b: [u8], at: u64) -> Option<u64> { if le(b, at, 2) == 0 { .None } else { .Some(sat_sub(le(b, at, 2), 273)) } }
+
+/// NVMe counts in units of 1000 sectors of 512 bytes, whatever the disk's own are.
+fn moved(b: [u8], at: u64) -> u64 { std.num.min(le(b, at, 8), 1 << 40) * 512000 }
+
+/// The NVMe health log: 512 bytes, laid out by the standard.
+pub fn parse_nvme(b: [u8]) -> Smart {
+    // An empty answer would read as a healthy disk.
+    if b.len() < 512 || (le(b, 1, 2) == 0 && le(b, 3, 1) == 0) { return Smart { note: "the disk gave no health data" } }
+    let alarms: Vec<str> = []
+    let names = ["spare space low", "too hot or cold", "unreliable", "read-only", "cache backup failed", "persistent memory failed"]
+    for i in 0..names.len() { if (le(b, 0, 1) >> i) & 1 == 1 { alarms.push(names[i].clone()) } }
+    let out = Smart {
+        passed: .Some(le(b, 0, 1) == 0), hours: .Some(le(b, 128, 8)), starts: .Some(le(b, 112, 8)), wear: .Some(le(b, 5, 1)),
+        written: .Some(moved(b, 48)), errors: .Some(le(b, 160, 8)), temp_c: celsius(b, 1), note: std.text.join(alarms, ", "),
+    }
+    out.facts = [
+        ("Spare space left", "${le(b, 3, 1)}% (alarm under ${le(b, 4, 1)}%)"), ("Data read", size_text(moved(b, 32))),
+        ("Read commands", "${le(b, 64, 8)}"), ("Write commands", "${le(b, 80, 8)}"), ("Time busy", age_text(std.num.min(le(b, 96, 8), 1 << 40) * 60)),
+        ("Unsafe power-offs", "${le(b, 144, 8)}"), ("Error log entries", "${le(b, 176, 8)}"),
+        ("Time too hot", "${le(b, 192, 4)} min"), ("Time dangerously hot", "${le(b, 196, 4)} min"),
+    ]
+    for i in 0..8u64 { if celsius(b, 200 + i * 2) is .Some(c) { out.facts.push(("Sensor ${i + 1}", "${c}C")) } }
+    out
+}
+
+/// What makers agree each ATA attribute means.
+fn attribute_name(id: u64) -> str {
+    match id {
+        1 => "Read errors", 3 => "Spin-up time", 4 => "Spin-ups", 5 => "Remapped sectors", 7 => "Seek errors", 9 => "Hours on", 10 => "Spin-up retries",
+        12 => "Starts", 177 => "Wear levelling", 184 => "End-to-end errors", 187 => "Uncorrectable errors", 188 => "Command timeouts",
+        190 => "Air temperature", 192 => "Unsafe power-offs", 193 => "Head parkings", 194 => "Temperature", 196 => "Remap events", 197 => "Pending sectors",
+        198 => "Lost sectors", 199 => "Cable errors", 241 => "Written", 242 => "Read", _ => "Attribute",
+    }
+}
+
+/// An ATA disk's SMART data: 512 bytes with up to 30 attributes. `passed` is the disk's own verdict.
+pub fn parse_ata(b: [u8], passed: Option<bool>) -> Smart {
+    let out = Smart { passed }
+    for i in 0..30u64 {
+        let at = 2 + i * 12
+        let id = le(b, at, 1)
+        if id == 0 { continue }
+        let raw = le(b, at + 5, 6)
+        match id {
+            // Some makers keep other counts in the high bytes.
+            5 => out.errors = plus(out.errors, .Some(raw & 0xffff)),
+            197 | 198 => out.errors = plus(out.errors, .Some(raw & 0xffffffff)),
+            9 => out.hours = .Some(raw & 0xffffff),
+            12 => out.starts = .Some(raw & 0xffffffff),
+            194 => out.temp_c = known(.Some(raw & 0xff)),
+            190 => out.temp_c = or(out.temp_c, known(.Some(raw & 0xff))),
+            _ => {},
+        }
+        // Each maker packs the raw number its own way, so it is shown as it comes.
+        out.facts.push(("$id ${attribute_name(id)}", "${le(b, at + 3, 1)}, worst ${le(b, at + 4, 1)}, raw $raw"))
+    }
+    if out.facts.is_empty() { return Smart { note: "the disk gave no health data" } }
+    out
+}
+
+/// One figure of the ATA device statistics.
+fn statistic(b: [u8], page: u64, at: u64, size: u64) -> Option<u64> {
+    let start = page * 512
+    // The top two bits say that the disk has the figure and that it holds now.
+    if le(b, start + 2, 1) != page || le(b, start + at + 7, 1) >> 6 != 3 { .None } else { .Some(le(b, start + at, size)) }
+}
+
+/// Adds the ATA device statistics, pages 0 to 7: unlike attributes, their units are standard.
+pub fn add_statistics(mut s: Smart, b: [u8], sector: u64) {
+    if statistic(b, 1, 24, 6) is .Some(n) { s.written = .Some(std.num.min(n, 1 << 48) * sector) }
+    if statistic(b, 1, 40, 6) is .Some(n) { note(mut s.facts, "Data read", size_text(std.num.min(n, 1 << 48) * sector)) }
+    s.hours = or(s.hours, statistic(b, 1, 16, 4))
+    s.wear = or(statistic(b, 7, 8, 1), s.wear)
+}
+
+/// The registers an ATA command leaves, out of SCSI sense data: count, LBA mid and LBA high.
+pub fn ata_registers(sense: [u8]) -> Option<(u64, u64, u64)> {
+    let form = le(sense, 0, 1) & 0x7f
+    if form == 0x72 && le(sense, 1, 1) & 15 <= 1 && le(sense, 8, 1) == 9 { return .Some((le(sense, 13, 1), le(sense, 17, 1), le(sense, 19, 1))) }
+    // The older form; 0 and 0x1d mean "ATA information available".
+    if form == 0x70 && le(sense, 2, 1) & 15 <= 1 && le(sense, 12, 2) == 0x1d00 { return .Some((le(sense, 6, 1), le(sense, 10, 1), le(sense, 11, 1))) }
+    .None
+}
+
+/// Sends an ATA command that reads `sectors`, or none, through SCSI. Returns the sense data and what it read.
+fn Win.ata(mut w: Win, fd: i32, command: u64, feature: u64, log: u64, sectors: u64) -> (Vec<u8>, Vec<u8>) needs { WinSys } fails { std.os.Errno } {
+    let size = sectors * 512
+    // struct sg_io_hdr (88 bytes), the command at 96, sense data at 112 and the rest from 144.
+    let at = w.room(144 + size, [])
+    Win.poke(at, le_bytes([
+        (0x53, 4), (if size > 0 { 0xfffffffd } else { 0xffffffff }, 4), (16, 1), (32, 1), (0, 2), (size, 4),
+        (at + 144, 8), (at + 96, 8), (at + 112, 8), (5000, 4),
+    ]))
+    // ATA PASS-THROUGH (16): read a count of sectors, or run and report the registers.
+    Win.poke(at + 96, le_bytes([
+        (0x85, 1), (if size > 0 { 0x08 } else { 0x06 }, 1), (if size > 0 { 0x0e } else { 0x20 }, 1), (0, 1), (feature, 1), (0, 1), (sectors, 1),
+        (0, 1), (log, 1), (0, 1), (if command == 0xb0 { 0x4f } else { 0 }, 1), (0, 1), (if command == 0xb0 { 0xc2 } else { 0 }, 1), (0, 1), (command, 1), (0, 1),
+    ]))
+    let _ = WinSys.ioctl(fd, 0x2285, at)? // SG_IO
+    let head = Win.peek(at, 88)
+    let failed = le(head, 68, 2) != 0 || le(head, 64, 1) != 0
+    (Win.peek(at + 112, 32), if failed { [] } else { Win.peek(at + 144, size) })
+}
+
+fn Win.nvme_linux(mut w: Win, fd: i32) -> Smart needs { WinSys } fails { std.os.Errno } {
+    // struct nvme_admin_cmd (72 bytes), then the log: get log page 2, 128 words, of the whole disk.
+    let at = w.room(72 + 512, [])
+    Win.poke(at, le_bytes([(2, 4), (0xffffffff, 4), (0, 8), (0, 8), (at + 72, 8), (0, 4), (512, 4), (0x7f0002, 4)]))
+    Win.poke(at + 64, le_bytes([(5000, 4)]))
+    let status = WinSys.ioctl(fd, 0xc0484e41, at)? // NVME_IOCTL_ADMIN_CMD
+    if status != 0 { return Smart { note: "the disk refused (NVMe status $status)" } }
+    parse_nvme(Win.peek(at + 72, 512))
+}
+
+fn Win.ata_linux(mut w: Win, fd: i32, sector: u64) -> Smart needs { WinSys } fails { std.os.Errno } {
+    // Asking whether it sleeps does not wake it; the rest would.
+    if ata_registers(w.ata(fd, 0xe5, 0, 0, 0)?.0) is .Some(r) { if r.0 <= 1 { return Smart { note: "asleep" } } }
+    let data = w.ata(fd, 0xb0, 0xd0, 0, 1)?.1
+    if data.is_empty() { return Smart { note: "no SMART, or it is off" } }
+    let passed: Option<bool> = .None
+    if ata_registers(w.ata(fd, 0xb0, 0xda, 0, 0)?.0) is .Some(r) {
+        if r.1 == 0x4f && r.2 == 0xc2 { passed = .Some(true) } else if r.1 == 0xf4 && r.2 == 0x2c { passed = .Some(false) }
+    }
+    let out = parse_ata(data, passed)
+    add_statistics(mut out, w.ata(fd, 0xb0, 0xd5, 4, 8)?.1, sector)
+    out
+}
+
+fn Win.smart_linux(mut w: Win, d: Disk) -> Smart needs { WinSys, std.sys.Fs } {
+    let nvme = d.id.starts_with("nvme")
+    // Many memory sticks choke on commands they do not know.
+    if !nvme && (!d.id.starts_with("sd") || d.kind == "removable") { return Smart { note: "this kind of disk has none" } }
+    // Non-blocking, so that opening does not wake it.
+    let opened = try std.sys.Fs.open("/dev/${d.id}", .ReadNonBlock)
+    match move opened {
+        .Ok(fd) => {
+            let n = fd.borrow().raw_fd()
+            let out = try { if nvme { w.nvme_linux(n)? } else { w.ata_linux(n, read_num("/sys/block/${d.id}/queue/logical_block_size") ?? 512)? } } catch {
+                std.os.Errno { code } => Smart { note: if code == 1 || code == 13 { "needs root" } else { "the disk did not answer (error $code)" } },
+            }
+            let _ = try std.sys.Fs.close(move fd)
+            out
+        },
+        .Err(e) => Smart { note: if e.kind is .Denied { "needs root" } else { "could not open the disk" } },
+    }
+}
+
+/// Neither question needs an administrator.
+fn Win.smart_windows(mut w: Win, d: Disk) -> Smart needs { WinSys } {
+    let disk = w.call(c"kernel32.dll", "CreateFileW", [w.room(0, wide("\\\\.\\PhysicalDrive${d.id}")), 0, 3, 0, 3, 0, 0]) ?? 0xffffffff
+    if disk == 0xffffffff { return Smart { note: "could not open the disk" } }
+    let power = w.room(4, [])
+    let told = w.call(c"kernel32.dll", "GetDevicePowerState", [disk, power]) ?? 0
+    let out = if told != 0 && le(Win.peek(power, 4), 0, 4) == 0 { Smart { note: "asleep" } } else if d.kind == "NVMe" {
+        // StorageDeviceProtocolSpecificProperty: NVMe, log page 2, 512 bytes after the 40 of this question.
+        let question: Vec<(u64, u64)> = [(50, 4), (0, 4), (3, 4), (2, 4), (2, 4), (0, 4), (40, 4), (512, 4), (0, 8), (0, 8)]
+        for _ in 0..64 { question.push((0, 8)) } // drivers want room for the answer here too
+        let b = w.disk_info(disk, 0x2d1400, question)
+        if b.len() < 560 { Smart { note: "the driver gives no health data" } } else { parse_nvme(b[48..560]) }
+    } else {
+        let b = w.disk_info(disk, 0x2d1100, []) // IOCTL_STORAGE_PREDICT_FAILURE: the verdict, then the SMART data
+        if b.len() < 4 { Smart { note: "the driver gives no health data" } } else {
+            let passed = le(b, 0, 4) == 0
+            let s = parse_ata(b[4..b.len()], .Some(passed))
+            // The verdict stands without the data.
+            s.passed = .Some(passed)
+            s
+        }
+    }
+    let _ = w.call(c"kernel32.dll", "CloseHandle", [disk])
+    out
+}
+
+/// Health changes slowly: every five minutes will do.
+fn Sampler.read_smart(mut s: Sampler, mut w: Win, mut host: Host) needs { WinSys, std.sys.Fs } {
+    let due = s.smart_ns == 0 || sat_sub(s.now_ns, s.smart_ns) > 300000000000
+    if due { s.smart_ns = std.num.max(s.now_ns, 1) }
+    for d in mut host.disks {
+        if d.kind == "virtual" { continue }
+        if due || !s.smart.contains(d.id) {
+            let new = if std.os.target() is .Windows { w.smart_windows(d) } else { w.smart_linux(d) }
+            // A sleeping disk keeps what it said when awake.
+            if !new.facts.is_empty() || !s.smart.contains(d.id) { s.smart.insert(d.id.clone(), new) }
+        }
+        d.smart = s.smart.lookup(d.id) ?? Smart {}
+        d.temp_c = or(d.temp_c, d.smart.temp_c)
+    }
+}

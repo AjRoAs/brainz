@@ -2,12 +2,10 @@ namespace brainz
 
 const GIB: u64 = 1073741824
 
-const NVME_SMART: str = "{\"smartctl\":{\"exit_status\":0},\"smart_status\":{\"passed\":true},\"nvme_smart_health_information_log\":{\"temperature\":44,\"percentage_used\":3,\"data_units_written\":2000,\"media_errors\":0},\"temperature\":{\"current\":44},\"power_cycle_count\":120,\"power_on_time\":{\"hours\":5000}}"
-
-/// Answers `smartctl` like a healthy NVMe disk, and `nvidia-smi` like a machine with one busy GPU and one CUDA process.
+/// Answers `nvidia-smi` like a machine with one busy GPU and one CUDA process.
 layer FakeSmi: std.sys.Process {
     fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
-        let out = if cmd.args[0] == "--json" { NVME_SMART } else if cmd.args[0].starts_with("--query-gpu") {
+        let out = if cmd.args[0].starts_with("--query-gpu") {
             "GPU-aa, NVIDIA GeForce RTX 4090, 87, 20480, 24564, 71, 390.55, 450.00, 2610, 62, 10501, 617.42, 1, 4, 16\n"
         } else { "GPU-aa, 42, 18000\n" }
         std.sys.Output { status: std.sys.Exit.Code { code: 0 }, stdout: out, stderr: "" }
@@ -175,7 +173,7 @@ test "one table covers CPU, NVIDIA, AMD, Intel and both NPU drivers" {
         assert h.volumes[2].id == "nvme0n1p10" && h.volumes[2].place == "/" && h.volumes[2].fs == "btrfs"
         assert h.volumes[3].id == "dm-0" && h.volumes[3].place == "/my home" && (h.volumes[3].free is .None)
         let disk = h.disks[0]
-        assert disk.smart.passed == .Some(true) && disk.smart.written == .Some(1024000000) && disk.smart.errors == .Some(0)
+        assert (disk.smart.passed is .None) && disk.smart.note == "could not open the disk"
         assert disk.name == "Fast SSD" && disk.kind == "NVMe gen4 x4" && disk.bytes == GIB && disk.temp_c == .Some(41)
         assert disk.read == .Some(1024000) && disk.written == .Some(0)
         assert h.nets[0].name == "igc" && h.nets[0].mbps == .Some(2500) && h.nets[0].down == .Some(2500000)
@@ -240,12 +238,45 @@ test "fdinfo nanoseconds and engine capacity" {
     assert parse_fdinfo("pos:\t0\n") is .None
 }
 
-test "SMART of a failing hard disk, of one out of reach and of nonsense" {
-    let bad = parse_smart("{\"logical_block_size\":512,\"smart_status\":{\"passed\":false},\"ata_smart_attributes\":{\"revision\":1,\"table\":[{\"id\":5,\"name\":\"Reallocated_Sector_Ct\",\"raw\":{\"value\":8,\"string\":\"8\"}},{\"id\":9,\"name\":\"Power_On_Hours\",\"raw\":{\"value\":7,\"string\":\"7\"}},{\"id\":197,\"name\":\"Current_Pending_Sector\",\"raw\":{\"value\":2,\"string\":\"2\"}},{\"id\":241,\"name\":\"Total_LBAs_Written\",\"raw\":{\"value\":1000,\"string\":\"1000\"}}]},\"power_on_time\":{\"hours\":40000}}")
-    assert bad.passed == .Some(false) && bad.errors == .Some(10) && bad.written == .Some(512000) && bad.hours == .Some(40000) && (bad.wear is .None)
-    let far = parse_smart("{\"smartctl\":{\"messages\":[{\"string\":\"Smartctl open device: /dev/sda failed: Permission denied\",\"severity\":\"error\"}],\"exit_status\":2}}")
-    assert (far.passed is .None) && far.note == "needs root"
-    assert parse_smart("not json").note == "smartctl gave no answer"
+fn blank(size: u64, bytes: [(u64, u64, u64)]) -> Vec<u8> {
+    let b = Vec.filled<u8>(size, 0)
+    for x in bytes { let n = le_bytes([(x.1, x.2)]); for i in 0..n.len() { b[x.0 + i] = n[i] } }
+    b
+}
+
+test "SMART of an NVMe disk with an alarm, and of one that says nothing" {
+    let s = parse_nvme(blank(512, [(0, 9, 1), (1, 317, 2), (3, 8, 1), (4, 10, 1), (5, 103, 1), (32, 4000, 8), (48, 2000, 8), (112, 120, 8), (128, 5000, 8), (144, 7, 8), (160, 2, 8), (200, 320, 2)]))
+    assert s.passed == .Some(false) && s.note == "spare space low, read-only"
+    assert s.temp_c == .Some(44) && s.wear == .Some(103) && s.written == .Some(1024000000) && s.starts == .Some(120) && s.hours == .Some(5000) && s.errors == .Some(2)
+    assert s.facts.contains(("Spare space left", "8% (alarm under 10%)")) && s.facts.contains(("Unsafe power-offs", "7")) && s.facts.contains(("Sensor 1", "47C"))
+    assert parse_nvme(blank(512, [])).passed is .None
+    assert parse_nvme([]).passed is .None
+    // Nonsense must not overflow.
+    let _ = parse_nvme(Vec.filled<u8>(512, 255))
+}
+
+test "SMART of an ATA disk and its statistics" {
+    let s = parse_ata(blank(512, [
+        (2, 5, 1), (5, 100, 1), (6, 99, 1), (7, 8, 6), (14, 197, 1), (19, 2, 6), (26, 9, 1), (31, 40000, 6), (38, 194, 1), (43, 0x2d00120023, 6),
+    ]), .Some(false))
+    assert s.passed == .Some(false) && s.errors == .Some(10) && s.hours == .Some(40000) && s.temp_c == .Some(35) && (s.wear is .None)
+    assert s.facts[0] == ("5 Remapped sectors", "100, worst 99, raw 8")
+    let there = 3u64 << 62
+    let pages = blank(4096, [(514, 1, 1), (536, there | 1000, 8), (552, 1 << 63 | 5, 8), (3586, 7, 1), (3592, there | 12, 8)])
+    add_statistics(mut s, pages, 512)
+    assert s.written == .Some(512000) && s.wear == .Some(12) && s.hours == .Some(40000)
+    assert s.facts.len() == 4 // what was read is there, but not valid
+    add_statistics(mut s, [], 512)
+    assert s.written == .Some(512000)
+    assert parse_ata([], .None).note == "the disk gave no health data"
+}
+
+test "ATA registers out of both forms of sense data" {
+    assert ata_registers(blank(32, [(0, 0x72, 1), (1, 1, 1), (8, 9, 1), (13, 255, 1), (17, 0x4f, 1), (19, 0xc2, 1)])) == .Some((255, 0x4f, 0xc2))
+    assert ata_registers(blank(32, [(0, 0x70, 1), (2, 1, 1), (6, 128, 1), (10, 0xf4, 1), (11, 0x2c, 1), (13, 0x1d, 1)])) == .Some((128, 0xf4, 0x2c))
+    // A refused command leaves registers that mean nothing.
+    assert ata_registers(blank(32, [(0, 0x72, 1), (1, 11, 1), (8, 9, 1)])) is .None
+    assert ata_registers(blank(32, [])) is .None
 }
 
 test "nvidia-smi columns it cannot fill" {

@@ -6,7 +6,13 @@ const HISTORY: u64 = 240
 
 const TABS: [str; 8] = ["1 Overview", "2 Compute", "3 Memory", "4 Power", "5 Tasks", "6 Graphs", "7 System", "8 Disks"]
 
-enum Msg { Read { snap: Snapshot } }
+enum Msg {
+    Read { snap: Snapshot },
+    /// A click on something that stands for a key.
+    Press { code: u32 },
+    /// A click on a row: a task, or a device in the compute tab.
+    Row { i: u64 },
+}
 
 struct Live {
     opts: Cli,
@@ -45,7 +51,7 @@ fn Live.remember(mut s: Live, key: str, value: Option<u64>) {
     s.history.insert(key.clone(), h)
 }
 
-fn update(mut s: Live, move msg: Msg) -> tui.Action needs { WinSys, std.sys.Fs } {
+fn update(mut s: Live, move msg: Msg) -> tui.Action needs { WinSys, std.sys.Fs, std.sys.Process } {
     match move msg {
         .Read(snap) => {
             for c in all_series(snap) { s.remember(c.key, c.now) }
@@ -54,6 +60,14 @@ fn update(mut s: Live, move msg: Msg) -> tui.Action needs { WinSys, std.sys.Fs }
                 s.facts = task_facts(mut s.win, old)
             }
             s.snap = .Some(move snap)
+        },
+        .Press(code) => return on_key(mut s, code),
+        .Row(i) => {
+            s.said = ""
+            if !s.lists() { s.chosen = i }
+            // A second click opens it.
+            else if s.row == i { return on_key(mut s, terminal.KEY_ENTER) }
+            else { s.row = i }
         },
     }
     .Redraw
@@ -89,34 +103,40 @@ fn on_event(mut s: Live, ev: terminal.Event) -> tui.Action needs { WinSys, std.s
         },
         .Key { code, mods, kind, .. } => {
             if kind == terminal.KEY_RELEASE || (mods & terminal.MOD_CTRL) != 0 { return .None }
-            s.said = ""
-            if s.open.clone() is .Some(t) { return on_dialog_key(mut s, t, code) }
-            if code == 'q' { return .Quit }
-            if code >= '1' && code < '1' + TABS.len().to_u32() { s.tab = (code - '1').to_u64(); s.chosen = 0 }
-            else if code == terminal.KEY_TAB || code == terminal.KEY_RIGHT { s.tab = (s.tab + 1) % TABS.len(); s.chosen = 0 }
-            else if code == terminal.KEY_LEFT { s.tab = (s.tab + TABS.len() - 1) % TABS.len(); s.chosen = 0 }
-            else if code == 'c' { s.sort = .Cpu; s.row = 0 }
-            else if code == 'm' { s.sort = .Mem; s.row = 0 }
-            else if code == 'g' { s.sort = .Gpu; s.row = 0 }
-            else if other && code == terminal.KEY_UP { s.chosen = sat_sub(s.chosen, 1) }
-            else if other && code == terminal.KEY_DOWN { s.chosen += 1 } // draw clamps it
-            else if other { return .None }
-            else if code == terminal.KEY_UP { s.row = sat_sub(s.row, 1) }
-            else if code == terminal.KEY_DOWN { s.row += 1 }
-            else if code == terminal.KEY_PAGE_UP { s.row = sat_sub(s.row, s.page) }
-            else if code == terminal.KEY_PAGE_DOWN { s.row += s.page }
-            else if code == terminal.KEY_HOME { s.row = 0 }
-            else if code == terminal.KEY_END { s.row = std.u32.MAX.to_u64() } // draw clamps it
-            else if code == terminal.KEY_ENTER || code == 'k' {
-                let .Some(t) = s.at.clone() else { return .None }
-                s.facts = task_facts(mut s.win, t)
-                s.open = .Some(t)
-                s.asking = code == 'k'
-            }
-            else { return .None }
+            return on_key(mut s, code)
         },
         _ => return .None,
     }
+    .Redraw
+}
+
+fn on_key(mut s: Live, code: u32) -> tui.Action needs { WinSys, std.sys.Fs, std.sys.Process } {
+    let other = !s.lists()
+    s.said = ""
+    if s.open.clone() is .Some(t) { return on_dialog_key(mut s, t, code) }
+    if code == 'q' { return .Quit }
+    if code >= '1' && code < '1' + TABS.len().to_u32() { s.tab = (code - '1').to_u64(); s.chosen = 0 }
+    else if code == terminal.KEY_TAB || code == terminal.KEY_RIGHT { s.tab = (s.tab + 1) % TABS.len(); s.chosen = 0 }
+    else if code == terminal.KEY_LEFT { s.tab = (s.tab + TABS.len() - 1) % TABS.len(); s.chosen = 0 }
+    else if code == 'c' { s.sort = .Cpu; s.row = 0 }
+    else if code == 'm' { s.sort = .Mem; s.row = 0 }
+    else if code == 'g' { s.sort = .Gpu; s.row = 0 }
+    else if other && code == terminal.KEY_UP { s.chosen = sat_sub(s.chosen, 1) }
+    else if other && code == terminal.KEY_DOWN { s.chosen += 1 } // draw clamps it
+    else if other { return .None }
+    else if code == terminal.KEY_UP { s.row = sat_sub(s.row, 1) }
+    else if code == terminal.KEY_DOWN { s.row += 1 }
+    else if code == terminal.KEY_PAGE_UP { s.row = sat_sub(s.row, s.page) }
+    else if code == terminal.KEY_PAGE_DOWN { s.row += s.page }
+    else if code == terminal.KEY_HOME { s.row = 0 }
+    else if code == terminal.KEY_END { s.row = std.u32.MAX.to_u64() } // draw clamps it
+    else if code == terminal.KEY_ENTER || code == 'k' {
+        let .Some(t) = s.at.clone() else { return .None }
+        s.facts = task_facts(mut s.win, t)
+        s.open = .Some(t)
+        s.asking = code == 'k'
+    }
+    else { return .None }
     .Redraw
 }
 
@@ -137,6 +157,35 @@ fn meter(mut v: tui.View<Msg>, util: Option<u64>, width: tui.Sizing) {
     let th = v.theme()
     v.progress(width: width, foreground: heat(th, util).foreground, track_color: th.selected,
         permille: (std.num.min(util ?? 0, 100) * 10).to_u16())
+}
+
+/// `tui.kit.tabs`, but each answers to a click.
+fn draw_tabs(mut v: tui.View<Msg>, active: u64) {
+    let th = v.theme()
+    let on: tui.Style = .{ foreground: th.accent.foreground, background: th.selected, attributes: th.accent.attributes, bold: true, underline: true }
+    let off: tui.Style = .{ foreground: th.quiet.foreground, attributes: th.quiet.attributes }
+    v.row(width: .Fill, height: .fixed(1), gap: 1, background: th.sunken, padding: .x(1)) { mut v =>
+        for i in 0..TABS.len() {
+            v.badge(TABS[i], if i == active { on } else { off })
+            v.on_click(.Press { code: '1' + i.to_u32() })
+        }
+    }
+}
+
+/// `tui.kit.key_hints`, but a click presses the key; 0 stands for none.
+fn draw_hints(mut v: tui.View<Msg>, hints: Vec<(str, str, u32)>) {
+    let th = v.theme()
+    let key: tui.Style = .{ foreground: th.accent.foreground, attributes: th.accent.attributes, bold: true }
+    let quiet: tui.Style = .{ foreground: th.quiet.foreground, attributes: th.quiet.attributes }
+    v.row(width: .Fill, height: .fixed(1), gap: 2, padding: .x(1)) { mut v =>
+        for h in hints {
+            v.rich { mut v =>
+                v.span(h.0, key)
+                v.span(" ${h.1}", quiet)
+            }
+            if h.2 != 0 { v.on_click(.Press { code: h.2 }) }
+        }
+    }
 }
 
 fn draw_usage(mut v: tui.View<Msg>, name: str, used: u64, total: u64) {
@@ -211,10 +260,13 @@ fn draw_tasks(mut v: tui.View<Msg>, s: Live, tasks: Vec<Task>, labels: Map<str, 
         put_cell(mut v, "PID", .fixed(7), th.quiet, true)
         put_cell(mut v, "USER", .fixed(10), th.quiet)
         put_cell(mut v, "CPU", .fixed(6), s.key_pen(th, .Cpu), true)
+        v.on_click(.Press { code: 'c' })
         put_cell(mut v, "RAM MiB", .fixed(8), s.key_pen(th, .Mem), true)
+        v.on_click(.Press { code: 'm' })
         put_cell(mut v, "DEV", .fixed(5), th.quiet)
         put_cell(mut v, "UTIL", .fixed(5), th.quiet, true)
         put_cell(mut v, "MEM MiB", .fixed(8), s.key_pen(th, .Gpu), true)
+        v.on_click(.Press { code: 'g' })
         put_cell(mut v, "TASK", .Fill, th.quiet)
     }
     for i in s.scroll..std.num.min(s.scroll + s.page, tasks.len()) {
@@ -229,6 +281,7 @@ fn draw_tasks(mut v: tui.View<Msg>, s: Live, tasks: Vec<Task>, labels: Map<str, 
             put_cell(mut v, if t.dev.is_empty() { "-" } else { "${t.mem / 1048576}" }, .fixed(8), th.text, true)
             put_cell(mut v, t.name, .Fill, th.title)
         }
+        v.on_click(.Row { i })
     }
 }
 
@@ -364,8 +417,11 @@ fn draw_task(mut v: tui.View<Msg>, s: Live, t: Task, labels: Map<str, str>) {
     let width = std.num.min(sat_sub(v.width().to_u64(), 4), 100).to_u16()
     tui.kit.modal(mut v, "task", clean("${t.pid} ${t.name}"), width: .fixed(width), max_height: v.height()) { mut v =>
         // First, so that a low terminal cannot cut it off.
-        if s.asking { put_cell(mut v, "End it? y: ask it to, f: force (loses unsaved work), other: cancel", .Fill, th.danger) }
-        else { put_cell(mut v, "k ends it, Esc closes", .Fill, th.quiet) }
+        if s.asking {
+            put_cell(mut v, "End it? Forcing loses unsaved work.", .Fill, th.danger)
+            draw_hints(mut v, [("y", "ask it to", 'y'), ("f", "force", 'f'), ("other", "cancel", terminal.KEY_ESCAPE)])
+        }
+        else { draw_hints(mut v, [("k", "end it", 'k'), ("Esc", "close", terminal.KEY_ESCAPE)]) }
         let rows: Vec<(str, str)> = [("User", or_dash(t.user)), ("CPU", show(t.cpu, "%")), ("RAM", "${t.ram / 1048576} MiB")]
         if !t.dev.is_empty() { rows.push(("Device", "${labels.lookup(t.dev) ?? ""}, ${show(t.util, "%")}, ${t.mem / 1048576} MiB")) }
         for f in s.facts { rows.push(f.clone()) }
@@ -380,6 +436,7 @@ fn draw_task(mut v: tui.View<Msg>, s: Live, t: Task, labels: Map<str, str>) {
             }
         }
     }
+    v.on_backdrop_click(.Press { code: terminal.KEY_ESCAPE })
 }
 
 /// `chosen` is the row to highlight, if any.
@@ -397,6 +454,7 @@ fn draw_table(mut v: tui.View<Msg>, t: Table, chosen: Option<u64> = .None) {
                     put_cell(mut v, if r == 0 { h.0 } else { t.rows[r - 1][i] }, width, pen, i > 0 && h.1 > 0)
                 }
             }
+            if r > 0 && (chosen is .Some(_)) { v.on_click(.Row { i: r - 1 }) }
         }
         if t.rows.is_empty() { put_cell(mut v, "nothing published", .Fill, th.faint) }
     }
@@ -429,9 +487,7 @@ fn draw_all(mut s: Live, mut v: tui.View<Msg>, reading: Option<Snapshot>) {
         let h = snap.host
         tui.kit.status_bar(mut v, "top", "brainz", clean("${h.os}  ${h.board}  ${h.cores} cores, ${h.threads} threads"))
 
-        let tabs: Vec<tui.kit.TabItem> = []
-        for name in TABS { tabs.push(tui.kit.TabItem { label: name.clone() }) }
-        tui.kit.tabs(mut v, "tabs", tabs, s.tab)
+        draw_tabs(mut v, s.tab)
 
         let labels = label_devices(snap.devices)
         let listed = s.lists()
@@ -474,7 +530,7 @@ fn draw_all(mut s: Live, mut v: tui.View<Msg>, reading: Option<Snapshot>) {
                     draw_pairs(mut v, h.details)
                 }
             },
-            7 => draw_tables(mut v, mut s, [disk_table(h), smart_table(h), volume_table(h)], room, 0) { _ => },
+            7 => draw_tables(mut v, mut s, [disk_table(h), smart_table(h), volume_table(h), disk_facts_table(h)], room, 0) { _ => },
             _ => {},
         }
         if listed {
@@ -490,14 +546,14 @@ fn draw_all(mut s: Live, mut v: tui.View<Msg>, reading: Option<Snapshot>) {
         for n in snap.notes { put_cell(mut v, " $n", .Fill, th.warn) }
         let last = std.num.min(s.scroll + s.page, tasks.len())
         v.row(width: .Fill, height: .fixed(1)) { mut v =>
-            let hints: Vec<tui.kit.KeyHint> = [tui.kit.KeyHint { key: "q", label: "quit" }, tui.kit.KeyHint { key: "1-8 Tab", label: "tabs" }]
+            let hints: Vec<(str, str, u32)> = [("q", "quit", 'q'), ("1-8 Tab", "tabs", terminal.KEY_TAB)]
             if listed {
-                hints.push(tui.kit.KeyHint { key: "c/m/g", label: "sort" })
-                hints.push(tui.kit.KeyHint { key: "Enter", label: "details" })
-                hints.push(tui.kit.KeyHint { key: "k", label: "end" })
+                hints.push(("c/m/g", "sort", 0))
+                hints.push(("Enter", "details", terminal.KEY_ENTER))
+                hints.push(("k", "end", 'k'))
             }
-            else { hints.push(tui.kit.KeyHint { key: "↑↓", label: if s.tab == 1 { "choose device" } else { "scroll" } }) }
-            tui.kit.key_hints(mut v, "keys", hints)
+            else { hints.push(("↑↓", if s.tab == 1 { "choose device" } else { "scroll" }, 0)) }
+            draw_hints(mut v, hints)
             if !s.said.is_empty() { put_cell(mut v, "${s.said} ", .Hug, th.warn, true) }
             else if listed { put_cell(mut v, "$last of ${tasks.len()} tasks ", .Hug, th.quiet, true) }
         }

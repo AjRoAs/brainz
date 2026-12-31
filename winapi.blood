@@ -3,9 +3,16 @@
 namespace brainz
 
 pub shareable extern service WinSys {
-    /// The one Linux call: the standard library does not say how full a file system is.
+    /// The standard library does not say how full a file system is.
     @target(os: "linux")
     fn statvfs(@ptr path: [u8], @ptr mut into: [u8]) -> i32 = "statvfs";
+    /// With the address of a buffer that holds addresses, which the standard library's cannot take.
+    @target(os: "linux")
+    fn ioctl(fd: i32, request: u64, ...at: u64) -> i32 fails { std.os.Errno } = "ioctl";
+    @target(os: "linux")
+    fn calloc(count: std.ffi.CSize, size: std.ffi.CSize) -> u64 = "calloc";
+    @target(os: "linux")
+    fn free(at: u64) = "free";
     @target(os: "windows")
     fn load_library(name: std.ffi.CStr, reserved: u64, flags: u32) -> u64 = "LoadLibraryExA";
     @target(os: "windows")
@@ -16,9 +23,7 @@ pub shareable extern service WinSys {
     fn heap_alloc(heap: u64, flags: u32, size: std.ffi.CSize) -> u64 = "HeapAlloc";
     @target(os: "windows")
     fn heap_free(heap: u64, flags: u32, at: u64) -> i32 = "HeapFree";
-    @target(os: "windows")
     fn copy_out(@ptr mut to: [u8], from: u64, size: std.ffi.CSize) -> u64 = "memcpy";
-    @target(os: "windows")
     fn copy_in(to: u64, @ptr from: [u8], size: std.ffi.CSize) -> u64 = "memcpy";
     /// Any function of up to eight integer or pointer arguments: 64-bit Windows passes each in a
     /// 64-bit slot, and the caller cleans up the ones the function does not take.
@@ -44,9 +49,15 @@ fn Win.peek(at: u64, size: u64) -> Vec<u8> needs { WinSys } {
 
 /// A zeroed buffer of `size` bytes, starting with `bytes`. The previous one is gone.
 fn Win.room(mut w: Win, size: u64, bytes: [u8]) -> u64 needs { WinSys } {
-    let heap = WinSys.process_heap()
-    if w.block != 0 { let _ = WinSys.heap_free(heap, 0, w.block) }
-    w.block = WinSys.heap_alloc(heap, 8, std.ffi.CSize.from_u64(std.num.max(size, bytes.len()) + 8)) // zeroed
+    let whole = std.ffi.CSize.from_u64(std.num.max(size, bytes.len()) + 8)
+    if std.os.target() is .Windows {
+        let heap = WinSys.process_heap()
+        if w.block != 0 { let _ = WinSys.heap_free(heap, 0, w.block) }
+        w.block = WinSys.heap_alloc(heap, 8, whole) // zeroed
+    } else {
+        WinSys.free(w.block)
+        w.block = WinSys.calloc(std.ffi.CSize.from_u64(1), whole)
+    }
     assert w.block != 0
     Win.poke(w.block, bytes)
     w.block
@@ -244,7 +255,7 @@ fn Win.disk_rows(mut w: Win, mut out: str) needs { WinSys } {
             _ => if seeks.len() < 9 { "" } else if seeks[8] == 0 { "SSD" } else { "HDD" },
         }
         w.part_rows(i, disk, mut out)
-        put_row(mut out, ["disk", "$i", "$maker ${c_text(about, le(about, 16, 4))}", kind, "${le(shape, 24, 8)}"])
+        put_row(mut out, ["disk", "$i", "$maker ${c_text(about, le(about, 16, 4))}", kind, "${le(shape, 24, 8)}", c_text(about, le(about, 20, 4))])
         let _ = w.call(c"kernel32.dll", "CloseHandle", [disk])
     }
 }
@@ -441,6 +452,11 @@ fn Win.host_rows(mut w: Win, mut s: Sampler, mut out: str) needs { WinSys } {
         f += next
     }
 
+    let clock = w.room(48, []) // SystemTimeOfDayInformation: when it started and now; a bigger buffer is refused
+    if w.call(c"ntdll.dll", "NtQuerySystemInformation", [3, clock, 48, 0]) == .Some(0) {
+        let times = Win.peek(clock, 16)
+        put_row(mut out, ["sys", "Running for", age_text(sat_sub(le(times, 8, 8), le(times, 0, 8)) / 10000000)])
+    }
     w.volume_rows(mut out)
     w.battery_row(mut out)
 

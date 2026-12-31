@@ -292,6 +292,15 @@ fn smart_table(h: Host) -> Table {
     out
 }
 
+fn disk_facts_table(h: Host) -> Table {
+    let out = Table { title: "disk details", heads: [("DISK", 8), ("DETAIL", 0), ("VALUE", 42)] }
+    for d in h.disks {
+        for f in d.facts { out.rows.push([d.id.clone(), f.0.clone(), f.1.clone()]) }
+        for f in d.smart.facts { out.rows.push([d.id.clone(), f.0.clone(), f.1.clone()]) }
+    }
+    out
+}
+
 fn volume_table(h: Host) -> Table {
     let out = Table { title: "partitions", heads: [("PART", 10), ("MOUNTED", 0), ("TYPE", 8), ("SIZE", 10), ("USED", 10), ("FREE", 10), ("USE", 4)] }
     for v in h.volumes {
@@ -350,7 +359,7 @@ pub fn render(snap: Snapshot, opts: Cli) -> str {
         out.push("${or_dash(d.fan)}\n")
     }
 
-    let tables = [memory_table(snap, labels), module_table(snap.host), compute_table(snap, labels), rail_table(snap.host), zone_table(snap.host), meter_table(snap.host), host_table(snap.host), disk_table(snap.host), smart_table(snap.host), volume_table(snap.host), net_table(snap.host)]
+    let tables = [memory_table(snap, labels), module_table(snap.host), compute_table(snap, labels), rail_table(snap.host), zone_table(snap.host), meter_table(snap.host), host_table(snap.host), disk_table(snap.host), smart_table(snap.host), volume_table(snap.host), disk_facts_table(snap.host), net_table(snap.host)]
     for t in tables { put_table(mut out, t) }
 
     let picked = pick_tasks(snap, labels, opts, opts.sort ?? .Cpu)

@@ -40,12 +40,17 @@ Pestañas, con `1` a `8`, Tab o las flechas izquierda y derecha:
 | Power | temperatura y vatios por dispositivo, medidores del procesador y todos los sensores que publica el sistema: temperaturas, ventiladores, voltajes y baterías |
 | Tasks | solo las tareas |
 | Graphs | carga, memoria, temperatura, potencia y reloj de cada dispositivo, y tráfico de red y discos, en el tiempo, con su media y su máximo; una columna por lectura, ↑ y ↓ si no caben todos |
-| System | cachés, juegos de instrucciones, BIOS y ranuras de RAM; adaptadores de red con su velocidad y tráfico |
-| Disks | tipo, temperatura y tráfico; salud (SMART): horas de uso, desgaste, datos escritos y errores; particiones con su espacio libre |
+| System | cachés, juegos de instrucciones, BIOS y ranuras de RAM; tiempo en marcha y carga media; adaptadores de red con su velocidad y tráfico |
+| Disks | tipo, temperatura y tráfico; salud (SMART): horas de uso, desgaste, datos escritos y errores; particiones con su espacio libre; firmware, tamaño de sector y todos los demás datos de salud de cada disco |
 
 Teclas: `c`, `m` y `g` ordenan por CPU, RAM y memoria de GPU; las flechas arriba y abajo, RePág, AvPág, Inicio,
 Fin y la rueda del ratón eligen una tarea; `q` o Ctrl-C salen. Las barras pasan a amarillo
 desde el 60% y a rojo desde el 85%.
+
+Con el ratón, si la terminal lo permite: pulsa una pestaña, una columna para ordenar (CPU, RAM MiB,
+MEM MiB), una tarea (otra vez para ver sus detalles), un dispositivo en Compute o una tecla de la
+línea inferior; pulsar fuera de los detalles los cierra. Para seleccionar texto, casi todas las
+terminales piden mantener Mayús.
 
 Intro muestra los detalles de la tarea elegida: padre, tiempo en marcha, hilos, máximo de RAM, uso de
 disco, programa y línea de comandos. `k` la termina tras preguntar: `y` le pide que acabe (SIGTERM) y
@@ -63,6 +68,7 @@ En la columna CPU de las tareas, 100% es un núcleo completo.
 | CPU, RAM y tareas | `/proc`, hwmon, RAPL (la potencia necesita root) |
 | Cachés, discos y red | `/sys`; BIOS y ranuras de RAM, la tabla SMBIOS (las ranuras necesitan root) |
 | Particiones y sensores | `/sys`, `/proc/mounts` y `statvfs`; hwmon, zonas térmicas y baterías |
+| Salud de los discos | el propio disco, por `ioctl`: el registro NVMe o SMART de ATA (necesita root) |
 | GPU NVIDIA | `nvidia-smi`, que instala el driver |
 | GPU AMD | sysfs de `amdgpu`; no necesita ROCm |
 | GPU Intel | sysfs y `fdinfo` de `i915`/`xe` |
@@ -74,6 +80,7 @@ En la columna CPU de las tareas, 100% es un núcleo completo.
 | CPU, RAM y tareas | `ntdll` y `kernel32`; el usuario de cada tarea, `wtsapi32` |
 | Placa, BIOS, cachés y módulos de RAM | tabla SMBIOS del firmware |
 | Discos y red | el driver del disco y los contadores "PhysicalDisk" y "Network Interface" |
+| Salud de los discos | el driver del disco: el registro NVMe o su predicción de fallos |
 | Particiones y batería | `kernel32` |
 | GPU y NPU | Direct3D (`gdi32`) y los contadores del Administrador de tareas (`pdh`) |
 | Driver y enlace PCIe | administrador de dispositivos (`cfgmgr32`) |
@@ -84,10 +91,14 @@ En la columna CPU de las tareas, 100% es un núcleo completo.
 En Windows la vista aparece enseguida y se completa en unos segundos: Windows tarda más de uno en
 abrir sus contadores, y OpenCL carga los drivers de todas las GPU.
 
-La salud de los discos necesita [smartmontools](https://www.smartmontools.org) instalado, y root en
-Linux o una terminal de administrador en Windows. Se lee cada 5 minutos, sin despertar a los discos
-que duermen. En Windows, la temperatura de los discos también sale de ahí, y no hay ventiladores ni
-voltajes: Windows no los da sin un driver propio.
+La salud de los discos no necesita otro programa: root en Linux, nada en Windows. Se lee cada 5
+minutos, sin despertar a los discos que duermen. No se pregunta a las memorias USB, ni a los discos SAS
+o tras una controladora RAID. En Windows casi ninguna caja USB responde, y los discos SATA no dicen
+cuánto se ha escrito en unidades conocidas, así que solo sale el número en bruto. El desgaste sale en
+los NVMe y, en Linux, en los SSD SATA que llevan las estadísticas estándar.
+
+En Windows, la temperatura de los discos también sale de ahí, y no hay ventiladores ni voltajes:
+Windows no los da sin un driver propio.
 
 Cómo leer los datos:
 

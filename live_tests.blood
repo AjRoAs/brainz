@@ -132,13 +132,60 @@ test "a task's details open, and only a second key ends it" {
     }
 }
 
+/// Clicks the first place that shows `text`.
+fn click(mut app: tui.TestApp<Msg>, mut s: Live, text: str) -> tui.Action needs { WinSys, std.sys.Fs, std.sys.Process } {
+    for r in 0..24u16 {
+        let line = app.row(r.to_u64())
+        if !line.contains(text) { continue }
+        let before = std.text.split_once(line, text) catch { NotFound => continue }
+        let col: u16 = 0
+        for _ in before.before.chars() { col += 1 }
+        let .Some(i) = app.click(col, r) else { return .None }
+        let .Some(m) = app.rt.msg_at(i) else { return .None }
+        let done = update(mut s, move m)
+        app.draw { mut v => draw(mut s, mut v) }
+        return done
+    }
+    assert false
+    .None
+}
+
+test "the mouse opens tabs, sorts, chooses and closes" {
+    provide { std.Unsafe, WinSys, std.sys.MemFs, FakeKill } {
+        let s = Live.new(Cli {})
+        let app = tui.TestApp.new<Msg>(80, 24)
+        let _ = update(mut s, .Read { snap: fake_reading() })
+        app.draw { mut v => draw(mut s, mut v) }
+        let _ = click(mut app, mut s, "5 Tasks")
+        assert s.tab == 4
+        let _ = click(mut app, mut s, "RAM MiB")
+        assert s.sort == .Mem && app.contains("task39")
+        let _ = click(mut app, mut s, "task37")
+        assert s.row == 2 && (s.open is .None)
+        let _ = click(mut app, mut s, "task37")
+        assert s.open is .Some(t) && t.name == "task37"
+        // Behind the details nothing answers, but it closes them.
+        assert app.click(0, 23) is .Some(i) && (app.rt.msg_at(i) is .Some(.Press { code }) && code == terminal.KEY_ESCAPE)
+        let _ = click(mut app, mut s, "k end it")
+        assert s.asking
+        let _ = click(mut app, mut s, "other cancel")
+        assert !s.asking && (s.open is .Some(_))
+        let _ = click(mut app, mut s, "Esc close")
+        assert s.open is .None
+        let _ = click(mut app, mut s, "2 Compute")
+        let _ = click(mut app, mut s, "Second")
+        assert s.tab == 1 && s.chosen == 1 && app.contains("9.8.7")
+        assert click(mut app, mut s, "q quit") is .Quit
+    }
+}
+
 test "a chart grows from the bottom and keeps the newest reading at the right" {
     assert chart([.Some(0), .None, .Some(50), .Some(100)], 5, 2) == ["    █", " ▁ ██"]
     assert chart([.Some(9), .Some(100)], 1, 1) == ["█"]
 }
 
 test "history keeps the last readings only" {
-    provide { std.Unsafe, WinSys, std.sys.MemFs } {
+    provide { std.Unsafe, WinSys, std.sys.MemFs, FakeKill } {
         let s = Live.new(Cli {})
         for _ in 0..HISTORY + 5 { let _ = update(mut s, .Read { snap: fake_reading() }) }
         assert (s.history.lookup("a") ?? []).len() == HISTORY

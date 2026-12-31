@@ -92,6 +92,15 @@ pub fn parse_windows(text: str, mut snap: Snapshot) {
             }),
             "compute" => compute.push(c),
             "detail" => details.push(c),
+            "sys" => note(mut host.details, c[1], c[2]),
+            "disk" => host.disks.push(Disk { id: c[1].clone(), name: c[2].clone(), kind: c[3].clone(), bytes: number(c[4]) ?? 0 }),
+            // `0 C: D:`
+            "disk read" => for d in mut host.disks { if d.id == c[1].split(" ")[0] { d.read = .Some(a) } },
+            "disk written" => for d in mut host.disks { if d.id == c[1].split(" ")[0] { d.written = .Some(a) } },
+            // The first of the three counters; bits per second.
+            "net speed" => host.nets.push(Net { id: "NET${host.nets.len()}", name: c[1].clone(), mbps: known(.Some(a / 1000000)) }),
+            "net down" => for n in mut host.nets { if n.name == c[1] { n.down = .Some(a) } },
+            "net up" => for n in mut host.nets { if n.name == c[1] { n.up = .Some(a) } },
             "gpumem" => {
                 counted = true
                 bump(mut dedicated, luid, a)
@@ -106,7 +115,7 @@ pub fn parse_windows(text: str, mut snap: Snapshot) {
                 let account = c[5].split("\\") // DOMAIN\user
                 tasks.push(Task {
                     pid: number(c[1]) ?? 0, name: c[2].clone(), cpu: number(c[3]),
-                    ram: number(c[4]) ?? 0, user: account[account.len() - 1].clone(),
+                    ram: number(c[4]) ?? 0, user: account[account.len() - 1].clone(), born: number(c[6]) ?? 0,
                 })
             },
             _ => {},

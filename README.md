@@ -30,7 +30,7 @@ brainz -p 42 -p 43      # by PID
 brainz -t 0 -s mem      # every task, by RAM
 ```
 
-Tabs, with `1` to `5`, Tab, or the left and right arrows:
+Tabs, with `1` to `7`, Tab, or the left and right arrows:
 
 | Tab | Contents |
 |---|---|
@@ -39,10 +39,16 @@ Tabs, with `1` to `5`, Tab, or the left and right arrows:
 | Memory | per device: dedicated or shared, used, total, free and clock; RAM modules and their speed |
 | Power | temperature and watts per device, the processor's power meters and the system's sensors |
 | Tasks | tasks only |
+| Graphs | load and memory of each device over time, one column per reading; ↑ and ↓ if they do not all fit |
+| System | caches, instruction sets, BIOS and RAM slots; disks and network adapters with their type, speed and traffic |
 
 Keys: `c`, `m` and `g` sort by CPU, RAM and GPU memory; the up and down arrows, PgUp, PgDn, Home,
-End and the mouse wheel scroll the tasks; `q` or Ctrl-C quits. Bars turn yellow from 60% and red
+End and the mouse wheel choose a task; `q` or Ctrl-C quits. Bars turn yellow from 60% and red
 from 85%.
+
+Enter shows the chosen task's details: parent, running time, threads, peak RAM, disk use, program and
+command line. `k` ends it after asking: `y` asks it to end (SIGTERM) and `f` forces it (SIGKILL).
+Windows has no polite way, so there both force it.
 
 If the output is not a terminal (`brainz | head`), it prints one reading and exits; with `-l`, one
 after another.
@@ -54,6 +60,7 @@ In the tasks' CPU column, 100% is one whole core.
 | Linux | Source |
 |---|---|
 | CPU, RAM and tasks | `/proc`, hwmon, RAPL (power needs root) |
+| Caches, disks and network | `/sys`; BIOS and RAM slots, the SMBIOS table (slots need root) |
 | NVIDIA GPU | `nvidia-smi`, which the driver installs |
 | AMD GPU | `amdgpu`'s sysfs; ROCm is not needed |
 | Intel GPU | sysfs and `fdinfo` of `i915`/`xe` |
@@ -63,7 +70,8 @@ In the tasks' CPU column, 100% is one whole core.
 | Windows | Source |
 |---|---|
 | CPU, RAM and tasks | `ntdll` and `kernel32`; each task's user, `wtsapi32` |
-| Board and RAM modules | the firmware's SMBIOS table |
+| Board, BIOS, caches and RAM modules | the firmware's SMBIOS table |
+| Disks and network | the disk driver and the "PhysicalDisk" and "Network Interface" counters; no disk temperature |
 | GPU and NPU | Direct3D (`gdi32`) and Task Manager's counters (`pdh`) |
 | Driver and PCIe link | device manager (`cfgmgr32`) |
 | System watts and temperature | the "Energy Meter" and "Thermal Zone" counters, if the machine has them |

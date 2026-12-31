@@ -131,7 +131,7 @@ brainz --once           # one reading as text
 brainz -d gpu -s gpu    # tasks on GPUs
 brainz -n python -u ana # by name and user</span></pre></div>
     <div><h3><span lang="es">Teclas</span><span lang="en">Keys</span></h3>
-      <p><span lang="es"><code>1</code> a <code>5</code> o Tab cambian de pestaña. <code>c</code>, <code>m</code> y <code>g</code> ordenan por CPU, RAM y memoria de GPU. Las flechas recorren tareas o dispositivos. <code>q</code> sale.</span><span lang="en"><code>1</code> to <code>5</code> or Tab switch tabs. <code>c</code>, <code>m</code> and <code>g</code> sort by CPU, RAM and GPU memory. The arrows move through tasks or devices. <code>q</code> quits.</span></p>
+      <p><span lang="es"><code>1</code> a <code>7</code> o Tab cambian de pestaña. <code>c</code>, <code>m</code> y <code>g</code> ordenan por CPU, RAM y memoria de GPU. Las flechas eligen tareas o dispositivos. Intro muestra los detalles de una tarea y <code>k</code> la termina, tras preguntar. <code>q</code> sale.</span><span lang="en"><code>1</code> to <code>7</code> or Tab switch tabs. <code>c</code>, <code>m</code> and <code>g</code> sort by CPU, RAM and GPU memory. The arrows choose tasks or devices. Enter shows a task’s details and <code>k</code> ends it, after asking. <code>q</code> quits.</span></p>
       <p style="margin-top:12px"><span lang="es">Comprueba la descarga con <a href="https://github.com/AjRoAs/brainz/releases/latest/download/SHA256SUMS">SHA256SUMS</a>.</span><span lang="en">Check your download against <a href="https://github.com/AjRoAs/brainz/releases/latest/download/SHA256SUMS">SHA256SUMS</a>.</span></p></div>
   </div>
 </section>
@@ -176,10 +176,12 @@ const heat=n=>n>=85?'var(--hot)':n>=60?'var(--warn)':'var(--ok)';
 const bar=n=>`<div class="bar"><i style="width:${n}%;background:${heat(n)}"></i></div>`;
 const meter=(l,n,t='')=>`<div class="m"><span>${l}</span>${bar(n)}<span style="color:${heat(n)}">${n}%</span><span>${t}</span></div>`;
 const table=(title,heads,rows,left=2)=>`<div class="box"><table><caption>${title}</caption><tr>${heads.map((h,i)=>`<th${i<left?' class="l"':''}>${h}</th>`).join('')}</tr>${rows.map(r=>`<tr>${r.map((c,i)=>`<td${i<left?' class="l"':''}>${c}</td>`).join('')}</tr>`).join('')}</table></div>`;
-const names=['1 Overview','2 Compute','3 Memory','4 Power','5 Tasks'];
+const names=['1 Overview','2 Compute','3 Memory','4 Power','5 Tasks','6 Graphs','7 System'];
 let tab=0,pick=2,tick=0;
 const cores=[62,18,44,9,71,33,12,88,27,5,40,16,52,21,8,36];
 const load={CPU0:34,GPU0:6,NPU0:41,GPU1:87};
+const past=Object.fromEntries(Object.entries(load).map(([k,n],j)=>[k,Array.from({length:60},(_,i)=>Math.max(1,Math.min(99,Math.round(n+9*Math.sin(i/3+j)+5*Math.sin(i*1.3))))) ]));
+const chart=(title,p)=>`<div class="box"><h3>${title} ${p.at(-1)}%</h3><svg viewBox="0 0 60 20" preserveAspectRatio="none" style="display:block;width:100%;height:70px" aria-hidden="true">${p.map((n,i)=>`<rect x="${i}" y="${20-n/5}" width=".9" height="${n/5}" style="fill:${heat(n)}"/>`).join('')}</svg></div>`;
 const dev=[
  ['CPU0','AMD Ryzen 7 8700G','14.2/31.2','58C','46W','4870MHz'],
  ['GPU0','AMD Radeon 780M Graphics','1.1/16.0','51C','4W','1100MHz'],
@@ -206,7 +208,11 @@ const views=[
    +table('RAM modules',['SLOT','TYPE','GiB','MT/s','RATED'],[['DIMM A2','DDR5','16.0',5600,5600],['DIMM B2','DDR5','16.0',5600,5600]],1),
  ()=>table('heat and power',['DEV','NAME','TEMP','POWER','FAN'],dev.map((d,i)=>[d[0],d[1],d[3],d[4],i===3?'62%':'-']))
    +table('power meters',['METER','POWER'],[['Apu Power','46.3W'],['CPU Power','38.1W'],['GPU Power','4.2W'],['NPU Power','2.1W']],1),
- taskTable];
+ taskTable,
+ ()=>`<div class="two">${dev.map(d=>chart(d[0]+' load',past[d[0]])+chart(d[0]==='CPU0'?'RAM':d[0]+' memory',past[d[0]].map(()=>Math.round(100*d[2].split('/')[0]/d[2].split('/')[1])))).join('')}</div>`,
+ ()=>`<div class="box"><h3>${dev[0][1]}</h3><div class="two">${[['L1 cache','512 KiB'],['L2 cache','8 MiB'],['L3 cache','16 MiB'],['CPU socket','AM5'],['RAM slots','2 of 4 in use'],['Instructions','sse4_2 avx avx2 avx512f']].map(r=>`<div class="kv"><span>${r[0]}</span>${r[1]}</div>`).join('')}</div></div>`
+   +table('disks',['DISK','MODEL','TYPE','GiB','TEMP','READ','WRITTEN'],[['nvme0n1','Samsung SSD 990 PRO 2TB','NVMe gen4 x4','1863.0','44C','212.4 MB/s','8.1 MB/s']])
+   +table('network',['NET','ADAPTER','LINK','RECEIVED','SENT'],[['eth0','Ethernet Controller I225-V','2500Mb/s','3.2 MB/s','140.5 kB/s']])];
 $('tabs').innerHTML=names.map((n,i)=>`<button role="tab" id="t${i}" aria-controls="view" data-t="${i}">${n}</button>`).join('');
 const draw=()=>{
   const focused=document.activeElement?.id;
@@ -217,7 +223,7 @@ const draw=()=>{
   if(/^d\d$/.test(focused))$(focused)?.focus();
 };
 $('tabs').onclick=e=>{const b=e.target.closest('[data-t]');if(b){tab=+b.dataset.t;draw()}};
-$('tabs').onkeydown=e=>{const s={ArrowRight:1,ArrowLeft:4}[e.key];if(s){tab=(tab+s)%5;draw();$('t'+tab).focus();e.preventDefault()}};
+$('tabs').onkeydown=e=>{const s={ArrowRight:1,ArrowLeft:names.length-1}[e.key];if(s){tab=(tab+s)%names.length;draw();$('t'+tab).focus();e.preventDefault()}};
 $('view').onclick=e=>{const b=e.target.closest('[data-d]');if(b){pick=+b.dataset.d;draw()}};
 $('view').onkeydown=e=>{const s={ArrowDown:1,ArrowUp:-1}[e.key];if(s&&e.target.dataset.d){pick=Math.max(0,Math.min(2,pick+s));draw();$('d'+pick).focus();e.preventDefault()}};
 draw();

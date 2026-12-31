@@ -1,9 +1,10 @@
 /// The live view: a worker reads the sensors, so keys answer while a reading is under way.
 namespace brainz
 
-const HISTORY: u64 = 60
+/// Readings kept: enough for a chart across half of a very wide terminal.
+const HISTORY: u64 = 240
 
-const TABS: [str; 5] = ["1 Overview", "2 Compute", "3 Memory", "4 Power", "5 Tasks"]
+const TABS: [str; 7] = ["1 Overview", "2 Compute", "3 Memory", "4 Power", "5 Tasks", "6 Graphs", "7 System"]
 
 enum Msg { Read { snap: Snapshot } }
 
@@ -11,12 +12,24 @@ struct Live {
     opts: Cli,
     sort: Sort,
     snap: Option<Snapshot> = .None,
-    /// Utilization per device id, oldest first.
+    /// Utilization per device id, and memory use per `<id> memory`, oldest first.
     history: Map<str, Vec<Option<u64>>> = Map.new(),
     /// Which of `TABS` is open.
     tab: u64 = 0,
-    /// Row chosen in the compute tab.
+    /// Device chosen in the compute tab, and the first one shown in the graphs tab.
     chosen: u64 = 0,
+    /// Row of the chosen task.
+    row: u64 = 0,
+    /// The task on that row in the last draw: what the user sees chosen, however the list moved since.
+    at: Option<Task> = .None,
+    /// The task whose details are open, and those details.
+    open: Option<Task> = .None,
+    facts: Vec<(str, str)> = [],
+    /// Whether the open details ask to end the task.
+    asking: bool = false,
+    /// How the last attempt to end one went.
+    said: str = "",
+    win: Win = Win {},
     scroll: u64 = 0,
     /// Task rows on screen, set by the last draw: what a page key moves by.
     page: u64 = 0,
@@ -24,14 +37,24 @@ struct Live {
 
 fn Live.new(opts: Cli) -> Live { Live { opts: opts.clone(), sort: opts.sort ?? .Cpu } }
 
-fn update(mut s: Live, move msg: Msg) -> tui.Action {
+/// Adds a reading, dropping the oldest beyond `HISTORY`.
+fn Live.remember(mut s: Live, key: str, value: Option<u64>) {
+    let h = s.history.remove(key) ?? []
+    h.push(value)
+    if h.len() > HISTORY { let _ = h.remove(0) ?? .None }
+    s.history.insert(key.clone(), h)
+}
+
+fn update(mut s: Live, move msg: Msg) -> tui.Action needs { WinSys, std.sys.Fs } {
     match move msg {
         .Read(snap) => {
             for d in snap.devices {
-                let h = s.history.lookup(d.id) ?? []
-                h.push(d.util)
-                if h.len() > HISTORY { let _ = h.remove(0) ?? .None }
-                s.history.insert(d.id.clone(), h)
+                s.remember(d.id, d.util)
+                s.remember("${d.id} memory", mem_percent(d))
+            }
+            if s.open.clone() is .Some(old) {
+                for t in snap.tasks { if t.pid == old.pid && t.born == old.born && t.dev == old.dev { s.open = .Some(t.clone()) } }
+                s.facts = task_facts(mut s.win, old)
             }
             s.snap = .Some(move snap)
         },
@@ -39,32 +62,60 @@ fn update(mut s: Live, move msg: Msg) -> tui.Action {
     .Redraw
 }
 
-fn on_event(mut s: Live, ev: terminal.Event) -> tui.Action {
+/// Keys while a task's details are open.
+fn on_dialog_key(mut s: Live, t: Task, code: u32) -> tui.Action needs { WinSys, std.sys.Fs, std.sys.Process } {
+    if s.asking {
+        s.asking = false
+        if code == 'y' || code == 'f' {
+            s.said = end_task(mut s.win, t, code == 'f')
+            s.open = .None
+        }
+    } else if code == 'k' { s.asking = true }
+    else if code == 'q' || code == terminal.KEY_ESCAPE || code == terminal.KEY_ENTER { s.open = .None }
+    else { return .None }
+    .Redraw
+}
+
+/// Whether the open tab lists tasks.
+fn Live.lists(s: Live) -> bool { s.tab == 0 || s.tab == 4 }
+
+fn on_event(mut s: Live, ev: terminal.Event) -> tui.Action needs { WinSys, std.sys.Fs, std.sys.Process } {
+    let by_device = s.tab == 1 || s.tab == 5
     match ev {
+        .Mouse { .. } if s.open is .Some(_) => return .None,
         .Mouse { kind, .. } => {
-            if s.tab == 1 && kind == terminal.MOUSE_SCROLL_UP { s.chosen = sat_sub(s.chosen, 1) }
-            else if s.tab == 1 && kind == terminal.MOUSE_SCROLL_DOWN { s.chosen += 1 }
-            else if kind == terminal.MOUSE_SCROLL_UP { s.scroll = sat_sub(s.scroll, 3) }
-            else if kind == terminal.MOUSE_SCROLL_DOWN { s.scroll += 3 }
+            if by_device && kind == terminal.MOUSE_SCROLL_UP { s.chosen = sat_sub(s.chosen, 1) }
+            else if by_device && kind == terminal.MOUSE_SCROLL_DOWN { s.chosen += 1 }
+            else if kind == terminal.MOUSE_SCROLL_UP { s.row = sat_sub(s.row, 3) }
+            else if kind == terminal.MOUSE_SCROLL_DOWN { s.row += 3 }
             else { return .None }
         },
         .Key { code, mods, kind, .. } => {
             if kind == terminal.KEY_RELEASE || (mods & terminal.MOD_CTRL) != 0 { return .None }
+            s.said = ""
+            if s.open.clone() is .Some(t) { return on_dialog_key(mut s, t, code) }
             if code == 'q' { return .Quit }
             if code >= '1' && code < '1' + TABS.len().to_u32() { s.tab = (code - '1').to_u64() }
             else if code == terminal.KEY_TAB || code == terminal.KEY_RIGHT { s.tab = (s.tab + 1) % TABS.len() }
             else if code == terminal.KEY_LEFT { s.tab = (s.tab + TABS.len() - 1) % TABS.len() }
-            else if code == 'c' { s.sort = .Cpu; s.scroll = 0 }
-            else if code == 'm' { s.sort = .Mem; s.scroll = 0 }
-            else if code == 'g' { s.sort = .Gpu; s.scroll = 0 }
-            else if s.tab == 1 && code == terminal.KEY_UP { s.chosen = sat_sub(s.chosen, 1) }
-            else if s.tab == 1 && code == terminal.KEY_DOWN { s.chosen += 1 } // draw clamps it
-            else if code == terminal.KEY_UP { s.scroll = sat_sub(s.scroll, 1) }
-            else if code == terminal.KEY_DOWN { s.scroll += 1 }
-            else if code == terminal.KEY_PAGE_UP { s.scroll = sat_sub(s.scroll, s.page) }
-            else if code == terminal.KEY_PAGE_DOWN { s.scroll += s.page }
-            else if code == terminal.KEY_HOME { s.scroll = 0 }
-            else if code == terminal.KEY_END { s.scroll = std.u32.MAX.to_u64() } // draw clamps it
+            else if code == 'c' { s.sort = .Cpu; s.row = 0 }
+            else if code == 'm' { s.sort = .Mem; s.row = 0 }
+            else if code == 'g' { s.sort = .Gpu; s.row = 0 }
+            else if by_device && code == terminal.KEY_UP { s.chosen = sat_sub(s.chosen, 1) }
+            else if by_device && code == terminal.KEY_DOWN { s.chosen += 1 } // draw clamps it
+            else if !s.lists() { return .None }
+            else if code == terminal.KEY_UP { s.row = sat_sub(s.row, 1) }
+            else if code == terminal.KEY_DOWN { s.row += 1 }
+            else if code == terminal.KEY_PAGE_UP { s.row = sat_sub(s.row, s.page) }
+            else if code == terminal.KEY_PAGE_DOWN { s.row += s.page }
+            else if code == terminal.KEY_HOME { s.row = 0 }
+            else if code == terminal.KEY_END { s.row = std.u32.MAX.to_u64() } // draw clamps it
+            else if code == terminal.KEY_ENTER || code == 'k' {
+                let .Some(t) = s.at.clone() else { return .None }
+                s.facts = task_facts(mut s.win, t)
+                s.open = .Some(t)
+                s.asking = code == 'k'
+            }
             else { return .None }
         },
         _ => return .None,
@@ -171,7 +222,7 @@ fn draw_tasks(mut v: tui.View<Msg>, s: Live, tasks: Vec<Task>, labels: Map<str, 
     }
     for i in s.scroll..std.num.min(s.scroll + s.page, tasks.len()) {
         let t = tasks[i]
-        v.row(width: .Fill, height: .fixed(1), gap: 1) { mut v =>
+        v.row(width: .Fill, height: .fixed(1), gap: 1, background: if i == s.row { th.selected } else { th.raised }) { mut v =>
             put_cell(mut v, "${t.pid}", .fixed(7), th.quiet, true)
             put_cell(mut v, or_dash(t.user), .fixed(10), th.quiet)
             put_cell(mut v, show(t.cpu, "%"), .fixed(6), if (t.cpu ?? 0) == 0 { th.faint } else { heat(th, t.cpu) }, true)
@@ -187,24 +238,93 @@ fn draw_tasks(mut v: tui.View<Msg>, s: Live, tasks: Vec<Task>, labels: Map<str, 
 /// The chosen device's card: its load over time, then its details in two columns.
 fn draw_details(mut v: tui.View<Msg>, s: Live, d: Device, h: Host) {
     let th = v.theme()
-    let rows = detail_rows(d, h)
-    let half = (rows.len() + 1) / 2
     tui.kit.card(mut v, "details", width: .Fill) { mut v =>
         v.row(width: .Fill, height: .fixed(1), gap: 1) { mut v =>
             put_cell(mut v, or_dash(d.name), .Fill, th.title)
-            put_cell(mut v, spark(s.history.lookup(d.id) ?? []), .fixed(30), heat(th, d.util), true)
+            let past = s.history.lookup(d.id) ?? []
+            put_cell(mut v, spark(past.slice(sat_sub(past.len(), 30), past.len())), .fixed(30), heat(th, d.util), true)
             put_cell(mut v, show(d.util, "%"), .fixed(4), heat(th, d.util), true)
         }
-        for r in 0..half {
-            v.row(width: .Fill, height: .fixed(1), gap: 2) { mut v =>
-                for i in [r, half + r] {
-                    v.row(width: .Fill, height: .fixed(1), gap: 1) { mut v =>
-                        if i < rows.len() {
-                            put_cell(mut v, rows[i].0, .fixed(16), th.quiet)
-                            put_cell(mut v, rows[i].1, .Fill, th.text)
-                        }
+        draw_pairs(mut v, detail_rows(d, h))
+    }
+}
+
+/// Labels and values in two columns.
+fn draw_pairs(mut v: tui.View<Msg>, rows: Vec<(str, str)>) {
+    let th = v.theme()
+    let half = (rows.len() + 1) / 2
+    for r in 0..half {
+        v.row(width: .Fill, height: .fixed(1), gap: 2) { mut v =>
+            for i in [r, half + r] {
+                v.row(width: .Fill, height: .fixed(1), gap: 1) { mut v =>
+                    if i < rows.len() {
+                        put_cell(mut v, rows[i].0, .fixed(19), th.quiet)
+                        put_cell(mut v, rows[i].1, .Fill, th.text)
                     }
                 }
+            }
+        }
+    }
+}
+
+/// One card per device and measure: its past as a chart, `rows` lines high.
+fn draw_chart(mut v: tui.View<Msg>, s: Live, key: str, title: str, now: Option<u64>, about: str, columns: u64, rows: u64) {
+    let th = v.theme()
+    tui.kit.card(mut v, key, width: .Fill) { mut v =>
+        v.row(width: .Fill, height: .fixed(1), gap: 1) { mut v =>
+            put_cell(mut v, title, .Hug, th.title)
+            put_cell(mut v, about, .Fill, th.quiet)
+            put_cell(mut v, show(now, "%"), .fixed(4), heat(th, now), true)
+        }
+        let lines = chart(s.history.lookup(key) ?? [], columns, rows)
+        for r in 0..rows {
+            v.row(width: .Fill, height: .fixed(1), gap: 1) { mut v =>
+                put_cell(mut v, if r == 0 { "100%" } else if r + 1 == rows { "0%" } else { "" }, .fixed(4), th.faint, true)
+                // Each line has the colour of the load it stands for.
+                put_cell(mut v, lines[r], .Fill, heat(th, .Some((rows - 1 - r) * 100 / rows)))
+            }
+        }
+    }
+}
+
+/// Load at the left and memory at the right, for as many devices as fit.
+fn draw_graphs(mut v: tui.View<Msg>, mut s: Live, snap: Snapshot, labels: Map<str, str>, width: u64, height: u64) {
+    let all = snap.devices.len()
+    // Borders, title and at least two lines each; no taller than is easy to read.
+    let fit = std.num.clamp(height / 5, 1, std.num.max(all, 1))
+    let rows = std.num.clamp(sat_sub(height / fit, 3), 2, 12)
+    s.chosen = std.num.min(s.chosen, sat_sub(all, fit))
+    // Two cards and the gap; borders, padding and the scale in each.
+    let columns = sat_sub(sat_sub(width, 1) / 2, 9)
+    for i in s.chosen..std.num.min(s.chosen + fit, all) {
+        let d = snap.devices[i]
+        let label = labels.lookup(d.id) ?? ""
+        v.row(width: .Fill, height: .Hug, gap: 1) { mut v =>
+            draw_chart(mut v, s, d.id, "$label load", d.util, d.name, columns, rows)
+            draw_chart(mut v, s, "${d.id} memory", if d.kind == "CPU" { "RAM" } else { "$label memory" }, mem_percent(d), "${mem_text(d)} GiB", columns, rows)
+        }
+    }
+}
+
+/// Everything about one task, over the rest.
+fn draw_task(mut v: tui.View<Msg>, s: Live, t: Task, labels: Map<str, str>) {
+    let th = v.theme()
+    let width = std.num.min(sat_sub(v.width().to_u64(), 4), 100).to_u16()
+    tui.kit.modal(mut v, "task", clean("${t.pid} ${t.name}"), width: .fixed(width), max_height: v.height()) { mut v =>
+        // First, so that a low terminal cannot cut it off.
+        if s.asking { put_cell(mut v, "End it? y: ask it to, f: force (loses unsaved work), other: cancel", .Fill, th.danger) }
+        else { put_cell(mut v, "k ends it, Esc closes", .Fill, th.quiet) }
+        let rows: Vec<(str, str)> = [("User", or_dash(t.user)), ("CPU", show(t.cpu, "%")), ("RAM", "${t.ram / 1048576} MiB")]
+        if !t.dev.is_empty() { rows.push(("Device", "${labels.lookup(t.dev) ?? ""}, ${show(t.util, "%")}, ${t.mem / 1048576} MiB")) }
+        for f in s.facts { rows.push(f.clone()) }
+        if s.facts.is_empty() { rows.push(("State", "it has ended")) }
+        for r in rows {
+            // A command line may run to pages.
+            let value = clean(r.1)
+            let lines = std.num.clamp((value.len() + width.to_u64()) / sat_sub(width.to_u64(), 19), 1, 4).to_u16()
+            v.row(width: .Fill, height: .Hug, max_height: lines, gap: 1, clip: true) { mut v =>
+                put_cell(mut v, r.0, .fixed(14), th.quiet)
+                v.text_untrusted(value, width: .Fill, foreground: th.text.foreground, wrap: true)
             }
         }
     }
@@ -238,11 +358,18 @@ fn draw_memory(mut v: tui.View<Msg>, h: Host) {
 }
 
 fn draw(mut s: Live, mut v: tui.View<Msg>) {
+    // Lent to the draw and put back: a copy would hold every task.
+    let snap = std.mem.replace(mut s.snap, .None)
+    draw_all(mut s, mut v, snap)
+    s.snap = snap
+}
+
+fn draw_all(mut s: Live, mut v: tui.View<Msg>, reading: Option<Snapshot>) {
     let th = v.theme()
     let width = v.width().to_u64()
     let height = v.height().to_u64()
     v.col(width: .Fill, height: .Fill, background: th.base) { mut v =>
-        let .Some(snap) = s.snap.clone() else {
+        let .Some(snap) = reading else {
             tui.kit.status_bar(mut v, "top", "brainz", "q quits")
             v.text(" Reading sensors...", foreground: th.quiet.foreground)
             return
@@ -255,7 +382,8 @@ fn draw(mut s: Live, mut v: tui.View<Msg>) {
         tui.kit.tabs(mut v, "tabs", tabs, s.tab)
 
         let labels = label_devices(snap.devices)
-        let tasks = pick_tasks(snap, labels, s.opts, s.sort)
+        let listed = s.lists()
+        let tasks = if listed { pick_tasks(snap, labels, s.opts, s.sort) } else { [] }
         if s.opts.top is .Some(n) { if n > 0 && tasks.len() > n { tasks = tasks.slice(0, n) } }
         // Status bar, tabs, the task card's borders and header, key hints.
         let taken = 6 + snap.notes.len()
@@ -293,27 +421,43 @@ fn draw(mut s: Live, mut v: tui.View<Msg>) {
                     draw_table(mut v, zone_table(h))
                 }
             },
+            5 => draw_graphs(mut v, mut s, snap, labels, width, sat_sub(height, 3 + snap.notes.len())),
+            6 => {
+                tui.kit.card(mut v, "computer", width: .Fill) { mut v =>
+                    put_cell(mut v, clean(or_dash(h.cpu)), .Fill, th.title)
+                    draw_pairs(mut v, h.details)
+                }
+                draw_table(mut v, disk_table(h))
+                draw_table(mut v, net_table(h))
+            },
             _ => {},
         }
-        let listed = s.tab == 0 || s.tab == 4
         if listed {
             s.page = std.num.max(sat_sub(height, taken), 1)
+            s.row = std.num.min(s.row, sat_sub(tasks.len(), 1))
+            // Scrolls no more than it takes to show the chosen row.
+            s.scroll = std.num.clamp(s.scroll, sat_sub(s.row + 1, s.page), s.row)
             s.scroll = std.num.min(s.scroll, sat_sub(tasks.len(), s.page))
+            s.at = tasks.get_cloned(s.row)
             tui.kit.card(mut v, "tasks", width: .Fill, height: .Fill) { mut v => draw_tasks(mut v, s, tasks, labels) }
         } else { v.col(width: .Fill, height: .Fill) { _ => } }
 
         for n in snap.notes { put_cell(mut v, " $n", .Fill, th.warn) }
         let last = std.num.min(s.scroll + s.page, tasks.len())
         v.row(width: .Fill, height: .fixed(1)) { mut v =>
-            let hints: Vec<tui.kit.KeyHint> = [tui.kit.KeyHint { key: "q", label: "quit" }, tui.kit.KeyHint { key: "1-5 Tab", label: "tabs" }]
+            let hints: Vec<tui.kit.KeyHint> = [tui.kit.KeyHint { key: "q", label: "quit" }, tui.kit.KeyHint { key: "1-7 Tab", label: "tabs" }]
             if listed {
-                hints.push(tui.kit.KeyHint { key: "c/m/g", label: "sort CPU/RAM/GPU" })
-                hints.push(tui.kit.KeyHint { key: "↑↓", label: "scroll" })
+                hints.push(tui.kit.KeyHint { key: "c/m/g", label: "sort" })
+                hints.push(tui.kit.KeyHint { key: "Enter", label: "details" })
+                hints.push(tui.kit.KeyHint { key: "k", label: "end" })
             }
+            if s.tab == 5 { hints.push(tui.kit.KeyHint { key: "↑↓", label: "scroll" }) }
             if s.tab == 1 { hints.push(tui.kit.KeyHint { key: "↑↓", label: "choose device" }) }
             tui.kit.key_hints(mut v, "keys", hints)
-            if listed { put_cell(mut v, "$last of ${tasks.len()} tasks ", .Hug, th.quiet, true) }
+            if !s.said.is_empty() { put_cell(mut v, "${s.said} ", .Hug, th.warn, true) }
+            else if listed { put_cell(mut v, "$last of ${tasks.len()} tasks ", .Hug, th.quiet, true) }
         }
+        if s.open is .Some(t) { draw_task(mut v, s, t, labels) }
     }
 }
 

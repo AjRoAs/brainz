@@ -17,10 +17,10 @@ pub shareable extern service WinSys {
     fn copy_out(@ptr mut to: [u8], from: u64, size: std.ffi.CSize) -> u64 = "memcpy";
     @target(os: "windows")
     fn copy_in(to: u64, @ptr from: [u8], size: std.ffi.CSize) -> u64 = "memcpy";
-    /// Any function of up to seven integer or pointer arguments: 64-bit Windows passes each in a
+    /// Any function of up to eight integer or pointer arguments: 64-bit Windows passes each in a
     /// 64-bit slot, and the caller cleans up the ones the function does not take.
     @target(os: "windows")
-    @indirect fn invoke(fp: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> u64;
+    @indirect fn invoke(fp: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64) -> u64;
 }
 
 struct Win {
@@ -67,9 +67,9 @@ fn Win.call(mut w: Win, lib: std.ffi.CStr, name: str, args: [u64]) -> Option<u64
         w.fns.insert(name.clone(), fp)
     }
     if fp == 0 { return .None }
-    let a: [u64; 7] = [0; 7]
+    let a: [u64; 8] = [0; 8]
     for i in 0..args.len() { a[i] = args[i] }
-    .Some(WinSys.invoke(fp, a[0], a[1], a[2], a[3], a[4], a[5], a[6]) & 0xffffffff)
+    .Some(WinSys.invoke(fp, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]) & 0xffffffff)
 }
 
 fn le_bytes(values: [(u64, u64)]) -> Vec<u8> {
@@ -210,16 +210,112 @@ fn Win.fixed_rows(mut w: Win) -> str needs { WinSys } {
         let _ = w.call(c"kernel32.dll", "GetSystemFirmwareTable", [0x52534d42, 0, at, size])
         let b = parse_smbios(Win.peek(at + 8, size - 8))
         put_row(mut out, ["board", b.board.clone()])
+        for d in b.details { put_row(mut out, ["sys", d.0.clone(), d.1.clone()]) }
         put_row(mut out, ["cpu", b.cpu.clone(), "${b.sockets}", "${b.cores}", "${b.threads}"])
         for m in b.modules {
             put_row(mut out, ["dimm", m.slot.clone(), m.kind.clone(), "${m.bytes}", "${m.speed}", "${m.rated}", m.maker.clone(), m.part.clone(), "${m.bits}"])
         }
     }
+    let sets: Vec<str> = []
+    for f in [("sse4_2", 38u64), ("avx", 39), ("avx2", 40), ("avx512f", 41)] {
+        if (w.call(c"kernel32.dll", "IsProcessorFeaturePresent", [f.1]) ?? 0) & 0xff != 0 { sets.push(f.0.clone()) }
+    }
+    put_row(mut out, ["sys", "Instructions", std.text.join(sets, " ")])
+    w.disk_rows(mut out)
     w.pci_rows(mut out)
     out
 }
 
-struct Process { pid: u64, name: str, born: u64, ticks: u64, ram: u64 }
+/// Model, kind and size of each disk. Asking needs no rights, unlike reading.
+fn Win.disk_rows(mut w: Win, mut out: str) needs { WinSys } {
+    // shortcut: only disks 0 to 31, list them from the device manager if someone has more.
+    for i in 0..32u64 {
+        let disk = w.call(c"kernel32.dll", "CreateFileW", [w.room(0, wide("\\\\.\\PhysicalDrive$i")), 0, 3, 0, 3, 0, 0]) ?? 0xffffffff
+        if disk == 0xffffffff { continue }
+        let about = w.disk_info(disk, 0x2d1400, [(0, 4), (0, 8)]) // StorageDeviceProperty
+        let seeks = w.disk_info(disk, 0x2d1400, [(7, 4), (0, 8)]) // StorageDeviceSeekPenaltyProperty
+        let shape = w.disk_info(disk, 0x700a0, []) // IOCTL_DISK_GET_DRIVE_GEOMETRY_EX
+        let _ = w.call(c"kernel32.dll", "CloseHandle", [disk])
+        let maker = c_text(about, le(about, 12, 4))
+        let kind = match le(about, 28, 4) {
+            17 => "NVMe", 7 => "USB", 12 | 13 => "SD card", 14 | 15 => "virtual",
+            _ => if seeks.len() < 9 { "" } else if seeks[8] == 0 { "SSD" } else { "HDD" },
+        }
+        put_row(mut out, ["disk", "$i", "$maker ${c_text(about, le(about, 16, 4))}", kind, "${le(shape, 24, 8)}"])
+    }
+}
+
+/// The NUL-terminated text at `at`; 0 means there is none.
+fn c_text(b: [u8], at: u64) -> str {
+    if at == 0 || at >= b.len() { return "" }
+    let end = at
+    while end < b.len() && b[end] != 0 { end += 1 }
+    ascii(b[at..end])
+}
+
+fn Win.disk_info(mut w: Win, disk: u64, code: u64, question: [(u64, u64)]) -> Vec<u8> needs { WinSys } {
+    let head = le_bytes([(0, 8)])
+    head.append_move(le_bytes(question))
+    let at = w.room(1048, head)
+    if (w.call(c"kernel32.dll", "DeviceIoControl", [disk, code, at + 8, head.len() - 8, at + 24, 1024, at, 0]) ?? 0) == 0 { return [] }
+    Win.peek(at + 24, std.num.min(le(Win.peek(at, 4), 0, 4), 1024))
+}
+
+/// Opens a process to ask about it; 0 if it has ended or this user may not.
+fn Win.open_process(mut w: Win, pid: u64) -> u64 needs { WinSys } {
+    w.call(c"kernel32.dll", "OpenProcess", [0x1000, 0, pid]) ?? 0
+}
+
+/// When a process started, as `Process.born`.
+fn Win.born(mut w: Win, pid: u64) -> Option<u64> needs { WinSys } {
+    let process = w.open_process(pid)
+    if process == 0 { return .None }
+    let at = w.room(32, [])
+    let got = w.call(c"kernel32.dll", "GetProcessTimes", [process, at, at + 8, at + 16, at + 24]) ?? 0
+    let born = le(Win.peek(at, 8), 0, 8)
+    let _ = w.call(c"kernel32.dll", "CloseHandle", [process])
+    if got == 0 { .None } else { .Some(born) }
+}
+
+/// See `task_facts`.
+fn Win.task_facts(mut w: Win, t: Task) -> Vec<(str, str)> needs { WinSys } {
+    let out: Vec<(str, str)> = []
+    let raw = w.system_info(5)
+    let all = parse_processes(raw.0, raw.1)
+    for p in all {
+        if p.pid != t.pid || p.born != t.born { continue }
+        let parent = "${p.parent}"
+        // A parent that started later is another process with its pid.
+        for q in all { if q.pid == p.parent && q.born <= p.born { parent = "${q.pid} ${q.name}" } }
+        note(mut out, "Parent", parent)
+        let at = w.room(8, [])
+        let _ = w.call(c"kernel32.dll", "GetSystemTimeAsFileTime", [at])
+        note(mut out, "Running for", age_text(sat_sub(le(Win.peek(at, 8), 0, 8), p.born) / 10000000))
+        note(mut out, "Threads", "${p.threads}")
+        note(mut out, "Open handles", "${p.handles}")
+        note(mut out, "Most RAM used", size_text(p.peak))
+        note(mut out, "Read and written", moved_text(p.read, p.written))
+    }
+    if out.is_empty() { return out }
+    let process = w.open_process(t.pid)
+    if process == 0 { return out }
+    let at = w.room(65544, le_bytes([(32768, 8)]))
+    if (w.call(c"kernel32.dll", "QueryFullProcessImageNameW", [process, 0, at + 8, at]) ?? 0) != 0 {
+        note(mut out, "Program", wide_text(Win.peek(at + 8, 65536), 0, 65536))
+    }
+    // ProcessCommandLineInformation: a UNICODE_STRING, then its text.
+    at = w.room(65552, [])
+    if w.call(c"ntdll.dll", "NtQueryInformationProcess", [process, 60, at, 65552, 0]) == .Some(0) {
+        note(mut out, "Command", wide_text(Win.peek(at + 16, le(Win.peek(at, 2), 0, 2)), 0, 65536))
+    }
+    let _ = w.call(c"kernel32.dll", "CloseHandle", [process])
+    out
+}
+
+struct Process {
+    pid: u64, name: str, born: u64, ticks: u64, ram: u64,
+    parent: u64, threads: u64, handles: u64, peak: u64, read: u64, written: u64,
+}
 
 /// Reads `SYSTEM_PROCESS_INFORMATION` records that were written at address `base`.
 pub fn parse_processes(b: [u8], base: u64) -> Vec<Process> {
@@ -234,6 +330,8 @@ pub fn parse_processes(b: [u8], base: u64) -> Vec<Process> {
             out.push(Process {
                 pid, name: if name.ends_with(".exe") { name[0..name.len() - 4].clone() } else { name },
                 born: le(b, at + 32, 8), ticks: le(b, at + 40, 8) + le(b, at + 48, 8), ram: le(b, at + 144, 8),
+                parent: le(b, at + 88, 8), threads: le(b, at + 4, 4), handles: le(b, at + 96, 4),
+                peak: le(b, at + 136, 8), read: le(b, at + 232, 8), written: le(b, at + 240, 8),
             })
         }
         let next = le(b, at, 4)
@@ -322,7 +420,7 @@ fn Win.host_rows(mut w: Win, mut s: Sampler, mut out: str) needs { WinSys } {
             .Some(d) if elapsed > 0 => "${d * 10000 / elapsed}", // 100 ns ticks; 100 is one core
             _ => "-",
         }
-        put_row(mut out, ["task", "${p.pid}", p.name.clone(), cpu, "${p.ram}", owners.lookup(p.pid) ?? ""])
+        put_row(mut out, ["task", "${p.pid}", p.name.clone(), cpu, "${p.ram}", owners.lookup(p.pid) ?? "", "${p.born}"])
     }
 }
 
@@ -447,6 +545,11 @@ fn Counters.open(mut c: Counters, mut w: Win) needs { WinSys } {
     c.add(mut w, "speed", "\\Processor Information(_Total)\\% Processor Performance")
     c.add(mut w, "mhz", "\\Processor Information(_Total)\\Processor Frequency")
     c.add(mut w, "rail", "\\Energy Meter(*)\\Power")
+    c.add(mut w, "disk read", "\\PhysicalDisk(*)\\Disk Read Bytes/sec")
+    c.add(mut w, "disk written", "\\PhysicalDisk(*)\\Disk Write Bytes/sec")
+    c.add(mut w, "net speed", "\\Network Interface(*)\\Current Bandwidth")
+    c.add(mut w, "net down", "\\Network Interface(*)\\Bytes Received/sec")
+    c.add(mut w, "net up", "\\Network Interface(*)\\Bytes Sent/sec")
     c.add(mut w, "zone", "\\Thermal Zone Information(*)\\High Precision Temperature")
     c.collect(mut w)
 }

@@ -3,7 +3,7 @@ namespace brainz
 /// Sixteen cores, two devices and 40 tasks; the last task is the biggest in RAM.
 fn fake_reading() -> Snapshot {
     let snap = Snapshot {
-        host: Host { os: "Test OS", board: "Board", cores: 8, threads: 16, ram_used: 3221225472, ram_total: 4294967296 },
+        host: Host { os: "Test OS", board: "Board", cores: 8, threads: 16, ram_used: 3221225472, ram_total: 4294967296, disks: [Disk { id: "sda", name: "Fast SSD" }] },
         devices: [
             Device { kind: "CPU", id: "cpu", name: "Test CPU", util: .Some(42) },
             Device { kind: "GPU", id: "a", name: "Evil\x1b[2J GPU", util: .Some(90), mem_used: .Some(1073741824), temp_c: .Some(71) },
@@ -18,67 +18,130 @@ fn fake_reading() -> Snapshot {
     snap
 }
 
-fn press(mut s: Live, code: u32) -> tui.Action {
+/// Answers for `kill` only: pid 101 belongs to someone else.
+layer FakeKill: std.sys.Process {
+    fn run_status(_cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } { fail std.sys.IoError { kind: .NotFound, path: "" } }
+    fn self_path() -> str fails { std.sys.IoError } { "" }
+    fn pid() -> u32 { 1 }
+    fn kill(pid: u64, _sig: i32) fails { std.os.Errno } { if pid == 101 { fail std.os.Errno { code: 1 } } }
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+fn press(mut s: Live, code: u32) -> tui.Action needs { WinSys, std.sys.Fs, std.sys.Process } {
     on_event(mut s, .Key { code, mods: 0, kind: terminal.KEY_PRESS })
 }
 
 test "the live view fills any terminal, sorts, scrolls and quits" {
-    let s = Live.new(Cli {})
-    let app = tui.TestApp.new<Msg>(140, 40)
-    app.draw { mut v => draw(mut s, mut v) }
-    assert app.contains("Reading sensors")
-
-    let _ = update(mut s, .Read { snap: fake_reading() })
-    for size in [(140u16, 40u16), (100, 30), (80, 24)] {
-        app.resize(size.0, size.1)
+    provide { std.Unsafe, WinSys, std.sys.MemFs, FakeKill } {
+        let s = Live.new(Cli {})
+        let app = tui.TestApp.new<Msg>(140, 40)
         app.draw { mut v => draw(mut s, mut v) }
-        let text = app.text()
-        assert text.contains("3.0/4.0 GiB")
-        assert text.contains("GPU0") && text.contains("71C")
-        assert !text.contains("\x1b")
-        assert text.contains("task0") && !text.contains("task39")
-        assert text.contains("a note") && text.contains("quit")
-        // The last visible row is the one the footer counts.
-        assert text.contains("task${s.page - 1}\n") || text.contains("task${s.page - 1} ")
-        assert text.contains("${s.page} of 40 tasks")
-    }
+        assert app.contains("Reading sensors")
 
-    // The compute tab shows the device the arrows choose.
-    let _ = press(mut s, '2')
-    app.draw { mut v => draw(mut s, mut v) }
-    assert app.contains("71C") && !app.contains("9.8.7")
-    let _ = press(mut s, terminal.KEY_DOWN)
-    let _ = press(mut s, terminal.KEY_DOWN)
-    app.draw { mut v => draw(mut s, mut v) }
-    assert app.contains("9.8.7") && s.chosen == 1
+        let _ = update(mut s, .Read { snap: fake_reading() })
+        for size in [(140u16, 40u16), (100, 30), (80, 24)] {
+            app.resize(size.0, size.1)
+            app.draw { mut v => draw(mut s, mut v) }
+            let text = app.text()
+            assert text.contains("3.0/4.0 GiB")
+            assert text.contains("GPU0") && text.contains("71C")
+            assert !text.contains("\x1b")
+            assert text.contains("task0") && !text.contains("task39")
+            assert text.contains("a note") && text.contains("quit")
+            // The last visible row is the one the footer counts.
+            assert text.contains("task${s.page - 1}\n") || text.contains("task${s.page - 1} ")
+            assert text.contains("${s.page} of 40 tasks")
+        }
 
-    // Every tab draws at the smallest size, by number (50 is `2`) and by arrow.
-    for tab in [(50u32, "TFLOPS"), (51, "RAM modules"), (52, "power meters"), (53, "17 of 40 tasks")] {
-        let _ = press(mut s, tab.0)
+        // The compute tab shows the device the arrows choose.
+        let _ = press(mut s, '2')
         app.draw { mut v => draw(mut s, mut v) }
-        assert app.contains(tab.1)
-        assert app.contains("quit")
-    }
-    let _ = press(mut s, terminal.KEY_RIGHT)
-    assert s.tab == 0
-    let _ = press(mut s, terminal.KEY_LEFT)
-    assert s.tab == 4
-    let _ = press(mut s, '1')
+        assert app.contains("71C") && !app.contains("9.8.7")
+        let _ = press(mut s, terminal.KEY_DOWN)
+        let _ = press(mut s, terminal.KEY_DOWN)
+        app.draw { mut v => draw(mut s, mut v) }
+        assert app.contains("9.8.7") && s.chosen == 1
 
-    let _ = press(mut s, 'm')
-    app.draw { mut v => draw(mut s, mut v) }
-    assert app.contains("task39") && !app.contains("task0 ")
-    let _ = press(mut s, terminal.KEY_END)
-    app.draw { mut v => draw(mut s, mut v) }
-    assert app.contains("task0 ") && app.contains("40 of 40 tasks")
-    assert s.scroll == 40 - s.page
-    let _ = press(mut s, terminal.KEY_HOME)
-    assert s.scroll == 0
-    assert press(mut s, 'q') is .Quit
+        // Every tab draws at the smallest size, by number (50 is `2`) and by arrow.
+        for tab in [(50u32, "TFLOPS"), (51, "RAM modules"), (52, "power meters"), (53, "17 of 40 tasks"), (54, "GPU0 memory"), (55, "network"), (56, "Fast SSD")] {
+            let _ = press(mut s, tab.0)
+            app.draw { mut v => draw(mut s, mut v) }
+            assert app.contains(tab.1)
+            assert app.contains("quit")
+        }
+        let _ = press(mut s, terminal.KEY_RIGHT)
+        assert s.tab == 0
+        let _ = press(mut s, terminal.KEY_LEFT)
+        assert s.tab == 7
+        let _ = press(mut s, '1')
+
+        let _ = press(mut s, 'm')
+        app.draw { mut v => draw(mut s, mut v) }
+        assert app.contains("task39") && !app.contains("task0 ")
+        let _ = press(mut s, terminal.KEY_END)
+        app.draw { mut v => draw(mut s, mut v) }
+        assert app.contains("task0 ") && app.contains("40 of 40 tasks")
+        assert s.scroll == 40 - s.page
+        let _ = press(mut s, terminal.KEY_HOME)
+        app.draw { mut v => draw(mut s, mut v) }
+        assert s.scroll == 0
+        assert press(mut s, 'q') is .Quit
+    }
+}
+
+test "a task's details open, and only a second key ends it" {
+    if std.os.target() is .Windows { return } // it would ask about real processes
+    provide { std.Unsafe, WinSys, std.sys.MemFs, FakeKill } {
+        for pid in 100..102u64 {
+            put("/proc/$pid/stat", "$pid (task) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 0 0 0\n")?
+            put("/proc/$pid/status", "State:\tS (sleeping)\nPPid:\t1\nThreads:\t3\n")?
+            put("/proc/$pid/cmdline", "/bin/task\0--fast\0")?
+        }
+        let s = Live.new(Cli {})
+        let app = tui.TestApp.new<Msg>(80, 24)
+        let _ = update(mut s, .Read { snap: fake_reading() })
+        app.draw { mut v => draw(mut s, mut v) }
+        let _ = press(mut s, terminal.KEY_ENTER)
+        app.draw { mut v => draw(mut s, mut v) }
+        assert app.contains("100 task0") && app.contains("/bin/task --fast") && app.contains("sleeping")
+        // `q` closes the details, not brainz.
+        assert press(mut s, 'q') is .Redraw
+        assert s.open is .None
+
+        let _ = press(mut s, 'k')
+        app.draw { mut v => draw(mut s, mut v) }
+        assert app.contains("End it?")
+        let _ = press(mut s, 'n')
+        assert s.said == "" && (s.open is .Some(_))
+        let _ = press(mut s, 'k')
+        let _ = press(mut s, 'y')
+        assert s.said == "asked 100 task0 to end" && (s.open is .None)
+        let _ = press(mut s, terminal.KEY_DOWN)
+        app.draw { mut v => draw(mut s, mut v) }
+        let _ = press(mut s, 'k')
+        let _ = press(mut s, 'f')
+        assert s.said == "101 task1 is not yours to end"
+        app.draw { mut v => draw(mut s, mut v) }
+        assert app.contains("not yours")
+
+        // Another process took the pid, or none did.
+        assert end_task(mut s.win, Task { pid: 100, born: 5 }, true).contains("already ended")
+        assert end_task(mut s.win, Task { pid: 999 }, true).contains("already ended")
+        assert end_task(mut s.win, Task { pid: 1 }, true).contains("stays")
+    }
+}
+
+test "a chart grows from the bottom and keeps the newest reading at the right" {
+    assert chart([.Some(0), .None, .Some(50), .Some(100)], 5, 2) == ["    █", " ▁ ██"]
+    assert chart([.Some(9), .Some(100)], 1, 1) == ["█"]
 }
 
 test "history keeps the last readings only" {
-    let s = Live.new(Cli {})
-    for _ in 0..HISTORY + 5 { let _ = update(mut s, .Read { snap: fake_reading() }) }
-    assert (s.history.lookup("a") ?? []).len() == HISTORY
+    provide { std.Unsafe, WinSys, std.sys.MemFs } {
+        let s = Live.new(Cli {})
+        for _ in 0..HISTORY + 5 { let _ = update(mut s, .Read { snap: fake_reading() }) }
+        assert (s.history.lookup("a") ?? []).len() == HISTORY
+        assert (s.history.lookup("a memory") ?? []).len() == HISTORY
+    }
 }

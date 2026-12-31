@@ -2,10 +2,12 @@ namespace brainz
 
 const GIB: u64 = 1073741824
 
-/// Answers `nvidia-smi` like a machine with one busy GPU and one CUDA process.
+const NVME_SMART: str = "{\"smartctl\":{\"exit_status\":0},\"smart_status\":{\"passed\":true},\"nvme_smart_health_information_log\":{\"temperature\":44,\"percentage_used\":3,\"data_units_written\":2000,\"media_errors\":0},\"temperature\":{\"current\":44},\"power_cycle_count\":120,\"power_on_time\":{\"hours\":5000}}"
+
+/// Answers `smartctl` like a healthy NVMe disk, and `nvidia-smi` like a machine with one busy GPU and one CUDA process.
 layer FakeSmi: std.sys.Process {
     fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
-        let out = if cmd.args[0].starts_with("--query-gpu") {
+        let out = if cmd.args[0] == "--json" { NVME_SMART } else if cmd.args[0].starts_with("--query-gpu") {
             "GPU-aa, NVIDIA GeForce RTX 4090, 87, 20480, 24564, 71, 390.55, 450.00, 2610, 62, 10501, 617.42, 1, 4, 16\n"
         } else { "GPU-aa, 42, 18000\n" }
         std.sys.Output { status: std.sys.Exit.Code { code: 0 }, stdout: out, stderr: "" }
@@ -33,9 +35,9 @@ fn fake_cpu(busy: u64, idle: u64) needs { std.sys.Fs } fails { std.sys.IoError }
     put("/etc/passwd", "root:x:0:0::/:/bin/sh\nana:x:1000:1000::/:/bin/sh\n")?
 }
 
-/// `used` CPU ticks; the name is hostile on purpose.
-fn fake_task(pid: u64, used: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
-    put("/proc/$pid/stat", "$pid (a) b) S 1 1 1 0 -1 0 0 0 0 0 $used 0 0 0 20 0 1 0 777 0 0\n")?
+/// `used` CPU ticks.
+fn fake_task(pid: u64, used: u64, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    put("/proc/$pid/stat", "$pid ($name) S 1 1 1 0 -1 0 0 0 0 0 $used 0 0 0 20 0 1 0 777 0 0\n")?
     put("/proc/$pid/status", "Name:\ta) b\nUid:\t1000\t1000\t1000\t1000\nVmRSS:\t   3072 kB\n")?
     std.sys.Fs.make_dir_all("/proc/$pid/fd")?
 }
@@ -49,7 +51,7 @@ fn find(snap: Snapshot, id: str) -> Device {
 }
 
 test "one table covers CPU, NVIDIA, AMD, Intel and both NPU drivers" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, FakeSmi } {
+    provide { std.Unsafe, WinSys, std.sys.MemFs, std.sys.Clock.Test, FakeSmi } {
         fake_cpu(100, 100)?
         put("/usr/share/misc/pci.ids", "# c\n1002  AMD\n\t744c  Navi 31\n\t\t1002 0e3b  sub\n8086  Intel\n\t56a0  DG2 [Arc A770]\n\t7d1d  Meteor Lake NPU\n")?
         // Discrete AMD, plus a connector and a display-only chip that must not be listed.
@@ -87,10 +89,52 @@ test "one table covers CPU, NVIDIA, AMD, Intel and both NPU drivers" {
         put("/sys/class/accel/accel1/device/uevent", "DRIVER=amdxdna\nPCI_SLOT_NAME=0000:c5:00.1\n")?
         put("/sys/class/accel/accel1/device/vbnv", "NPU Strix\n")?
         // The same client through two descriptors must count once.
-        put("/proc/42/comm", "game\n")?
-        put("/proc/7/comm", "idle-thing\n")?
-        fake_task(42, 1000)?
-        fake_task(7, 5)?
+        fake_task(42, 1000, "game")?
+        fake_task(7, 5, "idle) (thing")? // hostile on purpose
+        // Two cores with an L1 each and a shared L3; a disk and a network card, and made-up ones.
+        for i in 0..2 {
+            let cache = "/sys/devices/system/cpu/cpu$i/cache"
+            put("$cache/index0/level", "1\n")?
+            put("$cache/index0/type", "Data\n")?
+            put("$cache/index0/size", "48K\n")?
+            put("$cache/index0/shared_cpu_list", "$i\n")?
+            put("$cache/index3/level", "3\n")?
+            put("$cache/index3/type", "Unified\n")?
+            put("$cache/index3/size", "32768K\n")?
+            put("$cache/index3/shared_cpu_list", "0-1\n")?
+        }
+        put("/sys/block/nvme0n1/size", "2097152\n")?
+        put("/sys/block/nvme0n1/stat", "  1 0 1000 0 1 0 500 0 0 0 0\n")?
+        put("/sys/block/nvme0n1/device/model", "Fast SSD  \n")?
+        put("/sys/block/nvme0n1/device/hwmon1/temp1_input", "41000\n")?
+        put("/sys/block/nvme0n1/device/device/current_link_speed", "16.0 GT/s PCIe\n")?
+        put("/sys/block/nvme0n1/device/device/current_link_width", "4\n")?
+        for part in [("nvme0n1p1", "EFI system"), ("nvme0n1p2", ""), ("nvme0n1p10", "")] {
+            put("/sys/block/nvme0n1/${part.0}/partition", "1\n")?
+            put("/sys/block/nvme0n1/${part.0}/size", "1048576\n")?
+            put("/sys/block/nvme0n1/${part.0}/uevent", if part.1.is_empty() { "PARTN=2\n" } else { "PARTN=1\nPARTNAME=${part.1}\n" })?
+        }
+        put("/sys/block/dm-0/size", "1048576\n")?
+        std.sys.Fs.make_dir_all("/dev/mapper")?
+        std.sys.Fs.symlink("../dm-0", "/dev/mapper/home")?
+        put("/proc/mounts", "proc /proc proc rw 0 0\n/dev/mapper/home /my\\040home ext4 rw 0 0\n/dev/nvme0n1p10 / btrfs rw 0 0\n/dev/nvme0n1p10 /again btrfs rw 0 0\n")?
+        put("/proc/swaps", "Filename\tType\n/dev/nvme0n1p2   partition 100 0 -2\n")?
+        put("/sys/class/hwmon/hwmon0/name", "nct6798\n")?
+        put("/sys/class/hwmon/hwmon0/temp2_input", "35500\n")?
+        put("/sys/class/hwmon/hwmon0/temp2_label", "SYSTIN\n")?
+        put("/sys/class/hwmon/hwmon0/fan1_input", "1200\n")?
+        put("/sys/class/hwmon/hwmon0/in0_input", "1088\n")?
+        put("/sys/class/power_supply/BAT0/type", "Battery\n")?
+        put("/sys/class/power_supply/BAT0/capacity", "87\n")?
+        put("/sys/class/power_supply/BAT0/status", "Discharging\n")?
+        put("/sys/class/power_supply/BAT0/energy_full", "45000000\n")?
+        put("/sys/class/power_supply/BAT0/energy_full_design", "50000000\n")?
+        put("/sys/block/loop0/size", "2097152\n")?
+        put("/sys/class/net/eth0/device/uevent", "DRIVER=igc\n")?
+        put("/sys/class/net/eth0/speed", "2500\n")?
+        put("/sys/class/net/eth0/statistics/rx_bytes", "1000\n")?
+        put("/sys/class/net/eth0/statistics/tx_bytes", "0\n")?
+        put("/sys/class/net/lo/statistics/rx_bytes", "1000\n")?
         for fd in ["5", "6"] {
             std.sys.Fs.symlink("/dev/dri/renderD129", "/proc/42/fd/$fd")?
             put("/proc/42/fdinfo/$fd", fdinfo("0000:04:00.0", "drm-cycles-rcs:\t100\ndrm-total-cycles-rcs:\t1000\ndrm-resident-vram0:\t2048 KiB\n"))?
@@ -102,7 +146,9 @@ test "one table covers CPU, NVIDIA, AMD, Intel and both NPU drivers" {
 
         std.sys.Clock.Test.advance(std.time.seconds(1))
         fake_cpu(130, 170)?
-        fake_task(42, 1025)?
+        fake_task(42, 1025, "game")?
+        put("/sys/block/nvme0n1/stat", "  1 0 3000 0 1 0 500 0 0 0 0\n")?
+        put("/sys/class/net/eth0/statistics/rx_bytes", "2501000\n")?
         put("$arc/hwmon/hwmon4/energy1_input", "91000000\n")?
         put("$vpu/npu_busy_time_us", "251000\n")?
         for fd in ["5", "6"] {
@@ -120,6 +166,20 @@ test "one table covers CPU, NVIDIA, AMD, Intel and both NPU drivers" {
         assert h.load == [.Some(100), .Some(0)]
         assert h.ram_used == 4 * GIB
         assert h.swap_used == GIB
+        assert h.details.contains(("L1d cache", "96 KiB")) && h.details.contains(("L3 cache", "32 MiB"))
+        assert h.disks.len() == 1 && h.nets.len() == 1
+        assert h.zones == [("nct6798 SYSTIN", 35)]
+        assert h.meters == [("nct6798 fan1", "1200 rpm"), ("nct6798 in0", "1.08 V"), ("BAT0 charge", "87%, Discharging"), ("BAT0 capacity left", "90% of new")]
+        assert h.volumes.len() == 4
+        assert h.volumes[0].place == "(EFI system)" && h.volumes[1].place == "swap" && h.volumes[0].bytes == GIB / 2
+        assert h.volumes[2].id == "nvme0n1p10" && h.volumes[2].place == "/" && h.volumes[2].fs == "btrfs"
+        assert h.volumes[3].id == "dm-0" && h.volumes[3].place == "/my home" && (h.volumes[3].free is .None)
+        let disk = h.disks[0]
+        assert disk.smart.passed == .Some(true) && disk.smart.written == .Some(1024000000) && disk.smart.errors == .Some(0)
+        assert disk.name == "Fast SSD" && disk.kind == "NVMe gen4 x4" && disk.bytes == GIB && disk.temp_c == .Some(41)
+        assert disk.read == .Some(1024000) && disk.written == .Some(0)
+        assert h.nets[0].name == "igc" && h.nets[0].mbps == .Some(2500) && h.nets[0].down == .Some(2500000)
+        assert rate_text(h.nets[0].down) == "2.5 MB/s"
         let nv = find(snap, "GPU-aa")
         assert nv.util == .Some(87)
         assert nv.watts == .Some(390)
@@ -162,7 +222,7 @@ test "one table covers CPU, NVIDIA, AMD, Intel and both NPU drivers" {
 }
 
 test "an empty /proc and /sys is not a crash" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test } {
+    provide { std.Unsafe, WinSys, std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test } {
         let s = Sampler.new()
         let snap = s.sample_linux()
         assert snap.devices.len() == 1
@@ -178,6 +238,14 @@ test "fdinfo nanoseconds and engine capacity" {
     assert c.engines[0].3 == 2
     assert c.mem == 1048576
     assert parse_fdinfo("pos:\t0\n") is .None
+}
+
+test "SMART of a failing hard disk, of one out of reach and of nonsense" {
+    let bad = parse_smart("{\"logical_block_size\":512,\"smart_status\":{\"passed\":false},\"ata_smart_attributes\":{\"revision\":1,\"table\":[{\"id\":5,\"name\":\"Reallocated_Sector_Ct\",\"raw\":{\"value\":8,\"string\":\"8\"}},{\"id\":9,\"name\":\"Power_On_Hours\",\"raw\":{\"value\":7,\"string\":\"7\"}},{\"id\":197,\"name\":\"Current_Pending_Sector\",\"raw\":{\"value\":2,\"string\":\"2\"}},{\"id\":241,\"name\":\"Total_LBAs_Written\",\"raw\":{\"value\":1000,\"string\":\"1000\"}}]},\"power_on_time\":{\"hours\":40000}}")
+    assert bad.passed == .Some(false) && bad.errors == .Some(10) && bad.written == .Some(512000) && bad.hours == .Some(40000) && (bad.wear is .None)
+    let far = parse_smart("{\"smartctl\":{\"messages\":[{\"string\":\"Smartctl open device: /dev/sda failed: Permission denied\",\"severity\":\"error\"}],\"exit_status\":2}}")
+    assert (far.passed is .None) && far.note == "needs root"
+    assert parse_smart("not json").note == "smartctl gave no answer"
 }
 
 test "nvidia-smi columns it cannot fill" {
@@ -222,6 +290,17 @@ adapter	0x00000000_0x0000c3d4	Intel(R) AI Boost	0	${8 * GIB}	NPU	integrated	0	0	
 adapter	0x00000000_0x0000e5f6	Radeon(TM) 860M	134217728	${8 * GIB}	GPU	integrated	38	965	2800	0
 compute	0x00000000_0x0000a1b2	128	16384	512	2520	f32 f16 f64
 compute	Radeon (TM) 860M	8	512	0	3000	f32 f16
+sys	BIOS	ACME 1.2
+disk	0	ACME Fast	NVMe	${GIB}
+part	0	1	EFI	${GIB}
+part	0	2		${8 * GIB}
+volume	0.2	C:	Windows	NTFS	${8 * GIB}	${3 * GIB}
+volume	E:	E:		exFAT	${GIB}	${GIB}
+meter	Battery charge	87%, in use
+disk read	0 C: D:	5000000
+disk read	_Total	5000000
+net speed	Intel[R] Wi-Fi 6E	1200000000
+net down	Intel[R] Wi-Fi 6E	2500
 detail	63:00.0	Driver	32.0.16.1742 (2026-10-05)
 detail	63:00.0	PCIe link	gen 1 x16, 4.0 GB/s
 detail	63:00.0	Memory bus	384 bit
@@ -243,6 +322,12 @@ end
     parse_windows(text, mut snap)
     assert snap.host.cores == 8 && snap.host.threads == 16 && snap.host.load == [.Some(90), .Some(20), .Some(30)]
     assert snap.host.ram_used == 4 * GIB
+    assert snap.host.details == [("BIOS", "ACME 1.2")]
+    assert snap.host.disks.len() == 1 && snap.host.disks[0].read == .Some(5000000) && snap.host.disks[0].bytes == GIB
+    let v = volume_table(snap.host).rows
+    assert v.len() == 3 && v[0][1] == "(EFI)" && v[1][1] == "C: Windows" && v[1][5] == "3.0 GiB" && v[1][6] == "63%" && v[2][0] == "E:"
+    assert snap.host.meters == [("Battery charge", "87%, in use")]
+    assert snap.host.nets[0].mbps == .Some(1200) && snap.host.nets[0].down == .Some(2500)
     assert snap.devices.len() == 4
     assert snap.devices[0].util == .Some(12) && snap.devices[0].mhz == .Some(3800)
     let ai = find(snap, "0x00000000_0x0000c3d4")
@@ -306,7 +391,12 @@ test "SMBIOS gives the board, processor and modules, and survives garbage" {
     // An empty slot, and one too big for the short size field.
     add_part(mut b, 17, 40, [(0x10, 1)], "A2")
     add_part(mut b, 17, 40, [(0x0c, 0xff), (0x0d, 0x7f), (0x1d, 0x80), (0x10, 1)], "A3")
+    add_part(mut b, 0, 24, [(4, 1), (5, 2), (8, 3)], "ACME|1.2|10/05/2026")
+    // Level 1 of 512 KiB, then level 3 of 32 MiB in 64 KiB steps.
+    add_part(mut b, 7, 27, [(5, 0x80), (0x0a, 2)], "L1")
+    add_part(mut b, 7, 27, [(5, 0x82), (0x0a, 0x82)], "L3")
     let f = parse_smbios(b)
+    assert f.details == [("BIOS", "ACME 1.2 10/05/2026"), ("L1 cache", "512 KiB"), ("L3 cache", "32 MiB"), ("RAM slots", "2 of 3 in use")]
     assert f.board == "ACME X1" && f.cpu == "Fast CPU"
     assert f.sockets == 1 && f.cores == 8 && f.threads == 16
     assert f.modules.len() == 2
@@ -332,6 +422,31 @@ test "Windows' process and counter records, cut anywhere" {
     assert p.len() == 1
     assert p[0].pid == 77 && p[0].name == "ab" && p[0].ticks == 42 && p[0].ram == 4096
     for cut in 0..b.len() { let _ = parse_processes(b[0..cut], 0x1000); let _ = parse_counters(b[0..cut], 0x1000, 99) }
+}
+
+test "a real process shows its facts and ends" {
+    provide { std.sys.Host, std.Unsafe, WinSys } {
+        let windows = std.os.target() is .Windows
+        let cmd = std.sys.command(if windows { "ping.exe" } else { "sleep" })
+        cmd.args = if windows { ["-n", "60", "127.0.0.1"] } else { ["60"] }
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: false })?
+        defer child.abort()
+        let w = Win {}
+        let pid = child.pid().to_u64()
+        let born = if windows { w.born(pid) } else { born_linux(pid) }
+        let t = Task { pid, born: born ?? 0, name: "child" }
+        // A child that has only just started has no command line yet.
+        let command = ""
+        let give_up = std.sys.Clock.now() + 5000000000
+        while command.is_empty() && std.sys.Clock.now() < give_up {
+            for f in task_facts(mut w, t) { if f.0 == "Command" { command = f.1.clone() } }
+        }
+        assert command.contains("60")
+        assert task_facts(mut w, t).contains(("Threads", "1")) || windows
+        assert end_task(mut w, Task { born: t.born + 1, ..t.clone() }, true).contains("already ended")
+        assert end_task(mut w, t, true) == "ended $pid child"
+        assert child.wait_within(5000000000)? is .Some(_)
+    }
 }
 
 test "PCIe links and driver dates" {

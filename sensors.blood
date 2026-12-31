@@ -36,10 +36,12 @@ pub struct Device {
 }
 
 /// Sets a detail; a later, better source replaces an earlier one.
-fn Device.note(mut d: Device, label: str, value: str) {
+fn Device.note(mut d: Device, label: str, value: str) { note(mut d.details, label, value) }
+
+fn note(mut list: Vec<(str, str)>, label: str, value: str) {
     if value.is_empty() { return }
-    for old in mut d.details { if old.0 == label { old.1 = value.clone(); return } }
-    d.details.push((label.clone(), value.clone()))
+    for old in mut list { if old.0 == label { old.1 = value.clone(); return } }
+    list.push((label.clone(), value.clone()))
 }
 
 /// `gen 4 x8, 15.7 GB/s`: what the lanes carry each way after encoding.
@@ -65,6 +67,56 @@ pub struct Module {
     pub part: str = "",
 }
 
+pub struct Disk {
+    /// The system's name for it: `nvme0n1`, or its number on Windows.
+    pub id: str,
+    pub name: str = "",
+    pub kind: str = "",
+    pub bytes: u64 = 0,
+    pub temp_c: Option<u64> = .None,
+    /// Bytes per second.
+    pub read: Option<u64> = .None,
+    pub written: Option<u64> = .None,
+    pub smart: Smart = Smart {},
+}
+
+/// What a disk says of its own health.
+pub struct Smart {
+    pub passed: Option<bool> = .None,
+    pub hours: Option<u64> = .None,
+    pub starts: Option<u64> = .None,
+    /// Percent of its rated life used; can pass 100. Only NVMe has a standard figure.
+    pub wear: Option<u64> = .None,
+    pub written: Option<u64> = .None,
+    /// Sectors remapped, pending or lost; on NVMe, data errors.
+    pub errors: Option<u64> = .None,
+    pub temp_c: Option<u64> = .None,
+    /// Why there is no more, or what is wrong.
+    pub note: str = "",
+}
+
+/// A partition, or a file system made from some.
+pub struct Volume {
+    pub id: str,
+    /// Where it is mounted, or what it is called.
+    pub place: str = "",
+    pub fs: str = "",
+    pub bytes: u64 = 0,
+    pub used: Option<u64> = .None,
+    pub free: Option<u64> = .None,
+}
+
+/// A network adapter.
+pub struct Net {
+    pub id: str,
+    pub name: str = "",
+    /// Link speed in Mb/s.
+    pub mbps: Option<u64> = .None,
+    /// Bytes per second.
+    pub down: Option<u64> = .None,
+    pub up: Option<u64> = .None,
+}
+
 pub struct Host {
     pub os: str = "",
     pub board: str = "",
@@ -81,13 +133,22 @@ pub struct Host {
     pub modules: Vec<Module> = [],
     /// Power meters inside the machine, in milliwatts.
     pub rails: Vec<(str, u64)> = [],
+    /// Fans, voltages, currents and batteries, as label and value.
+    pub meters: Vec<(str, str)> = [],
     /// Temperature sensors, in degrees.
     pub zones: Vec<(str, u64)> = [],
+    /// Processor, firmware and memory slots, as label and value.
+    pub details: Vec<(str, str)> = [],
+    pub disks: Vec<Disk> = [],
+    pub volumes: Vec<Volume> = [],
+    pub nets: Vec<Net> = [],
 }
 
 /// One process, or one per device when it uses several.
 pub struct Task {
     pub pid: u64,
+    /// When it started, in the system's own units: tells it from a later process with its pid.
+    pub born: u64 = 0,
     pub user: str = "",
     pub name: str = "",
     /// 100 is one whole core.
@@ -114,10 +175,15 @@ pub struct Sampler {
     names: Map<str, str>,
     /// CPU ticks of all cores together since the last sample.
     ticks: u64,
+    /// What does not change while brainz runs, read again if processors come or go.
+    fixed: Host,
+    /// The last SMART answers, by disk, and when they came.
+    smart: Map<str, Smart>,
+    smart_ns: u64,
 }
 
 pub fn Sampler.new() -> Sampler {
-    Sampler { prev: Map.new(), cur: Map.new(), prev_ns: 0, now_ns: 0, names: Map.new(), ticks: 0 }
+    Sampler { prev: Map.new(), cur: Map.new(), prev_ns: 0, now_ns: 0, names: Map.new(), ticks: 0, fixed: Host {}, smart: Map.new(), smart_ns: 0 }
 }
 
 fn sat_sub(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
@@ -149,14 +215,17 @@ fn Sampler.busy_ns(mut s: Sampler, key: str, ns: u64) -> Option<u64> {
     match s.delta(key, ns) { .Some(d) => .Some(ratio(d, elapsed)), .None => .None }
 }
 
-/// Average milliwatts from a running total in microjoules.
-fn Sampler.milliwatts(mut s: Sampler, key: str, uj: u64) -> Option<u64> {
+/// Growth per second of a running total.
+fn Sampler.per_second(mut s: Sampler, key: str, value: u64) -> Option<u64> {
     let elapsed = sat_sub(s.now_ns, s.prev_ns)
-    match s.delta(key, uj) {
-        .Some(d) if elapsed > 0 => .Some((d.to_f64() * 1000000.0 / elapsed.to_f64()).to_u64()),
+    match s.delta(key, value) {
+        .Some(d) if elapsed > 0 => .Some((d.to_f64() * 1000000000.0 / elapsed.to_f64()).to_u64()),
         _ => .None,
     }
 }
+
+/// Average milliwatts from a running total in microjoules.
+fn Sampler.milliwatts(mut s: Sampler, key: str, uj: u64) -> Option<u64> { scaled(s.per_second(key, uj), 1000) }
 
 fn read(path: str) -> str needs { std.sys.Fs } {
     (std.sys.Fs.read_text(path) ?? "").trim()
@@ -228,13 +297,282 @@ fn busy_ratio(busy: Option<u64>, whole: u64) -> Option<u64> {
 
 fn mem_field(meminfo: str, key: str) -> u64 { bytes_of(field(meminfo, key, ":")) ?? 0 }
 
-fn read_host(mut s: Sampler, mut snap: Snapshot) needs { std.sys.Fs } {
-    let info = read("/proc/cpuinfo")
+/// What does not change while the machine runs.
+fn fixed_host(info: str, threads: u64) -> Host needs { std.sys.Fs } {
+    let dmi = "/sys/class/dmi/id"
+    // Root only.
+    let firmware = parse_smbios(std.sys.Fs.read("/sys/firmware/dmi/tables/DMI") ?? [])
     let host = Host {
         os: "${field(read("/etc/os-release"), "PRETTY_NAME", "=").replace("\"", "")} (${read("/proc/sys/kernel/osrelease")})",
-        board: "${read("/sys/class/dmi/id/board_vendor")} ${read("/sys/class/dmi/id/board_name")}".trim().clone(),
-        cpu: field(info, "model name", ":"),
+        board: "${read("$dmi/board_vendor")} ${read("$dmi/board_name")}".trim().clone(),
+        cpu: field(info, "model name", ":"), threads, modules: firmware.modules, details: firmware.details,
     }
+    let cores: Set<str> = Set.new()
+    let sockets: Set<str> = Set.new()
+    let caches: Set<str> = Set.new()
+    let sizes: Map<str, u64> = Map.new()
+    let fastest: u64 = 0
+    for cpu in list("/sys/devices/system/cpu") {
+        // `cpu7`, not `cpufreq`; one that is off has no topology.
+        if !cpu.starts_with("cpu") || number(cpu[3..cpu.len()]) is .None { continue }
+        let dir = "/sys/devices/system/cpu/$cpu"
+        let siblings = read("$dir/topology/thread_siblings_list")
+        if siblings.is_empty() { continue }
+        let _ = cores.insert(siblings)
+        let _ = sockets.insert(read("$dir/topology/physical_package_id"))
+        fastest = std.num.max(fastest, read_num("$dir/cpufreq/cpuinfo_max_freq") ?? 0)
+        for c in list("$dir/cache") {
+            if !c.starts_with("index") { continue }
+            let kind = match read("$dir/cache/$c/type") { "Data" => "d", "Instruction" => "i", _ => "" }
+            let level = "L${read("$dir/cache/$c/level")}$kind cache"
+            // Cores that share a cache all list it.
+            if !caches.insert("$level ${read("$dir/cache/$c/shared_cpu_list")}") { continue }
+            bump(mut sizes, level, (number(read("$dir/cache/$c/size").replace("K", "")) ?? 0) * 1024)
+        }
+    }
+    host.cores = cores.len()
+    host.sockets = sockets.len()
+
+    note(mut host.details, "Computer", "${read("$dmi/sys_vendor")} ${read("$dmi/product_name")}".trim())
+    note(mut host.details, "BIOS", "${read("$dmi/bios_vendor")} ${read("$dmi/bios_version")} ${read("$dmi/bios_date")}".trim())
+    for size in sizes.entries() { note(mut host.details, size.0, size_text(size.1)) }
+    if fastest > 0 { note(mut host.details, "CPU top clock", "${fastest / 1000}MHz") }
+    let family = field(info, "cpu family", ":")
+    if !family.is_empty() { note(mut host.details, "CPU family", "$family, model ${field(info, "model", ":")}, stepping ${field(info, "stepping", ":")}") }
+    note(mut host.details, "Microcode", field(info, "microcode", ":"))
+    note(mut host.details, "Governor", read("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"))
+    let flags = field(info, "flags", ":").split(" ")
+    let sets: Vec<str> = []
+    for f in ["sse4_2", "aes", "sha_ni", "avx", "avx2", "fma", "avx_vnni", "avx512f", "avx512_vnni", "avx512_bf16", "amx_tile"] {
+        if flags.contains(f) { sets.push(f.clone()) }
+    }
+    note(mut host.details, "Instructions", std.text.join(sets, " "))
+    note(mut host.details, "Virtualization", if flags.contains("hypervisor") { "this is a virtual machine" } else if flags.contains("vmx") { "VT-x" } else if flags.contains("svm") { "AMD-V" } else { "" })
+    let nodes: u64 = 0
+    for n in list("/sys/devices/system/node") { if n.starts_with("node") { nodes += 1 } }
+    if nodes > 1 { note(mut host.details, "NUMA nodes", "$nodes") }
+    host
+}
+
+/// Disks and network adapters that are hardware, not made up by the kernel.
+fn read_io(mut s: Sampler, mut host: Host) needs { std.sys.Fs } {
+    for id in list("/sys/block") {
+        let dir = "/sys/block/$id"
+        let bytes = (read_num("$dir/size") ?? 0) * 512 // sectors, whatever the disk's own are
+        if bytes == 0 || list("$dir/device").is_empty() { continue }
+        let nvme = id.starts_with("nvme")
+        let kind = if nvme { "NVMe" } else if id.starts_with("vd") { "virtual" } else if read("$dir/removable") == "1" { "removable" }
+            else if read("$dir/queue/rotational") == "1" { "HDD" } else { "SSD" }
+        if nvme {
+            let gen = link_gen("$dir/device/device/current_link_speed")
+            if gen > 0 { kind.push(" gen$gen x${read("$dir/device/device/current_link_width")}") }
+        }
+        let temp: Option<u64> = .None
+        for parent in ["$dir/device", "$dir/device/hwmon"] {
+            for h in list(parent) { if h.starts_with("hwmon") { temp = or(temp, scaled(read_num("$parent/$h/temp1_input"), 1000)) } }
+        }
+        // reads, merged, sectors, ms, writes, merged, sectors...
+        let n: Vec<u64> = []
+        for w in read("$dir/stat").split(" ") { if number(w) is .Some(v) { n.push(v) } }
+        let disk = Disk { id: id.clone(), name: read("$dir/device/model"), kind, bytes, temp_c: temp }
+        if n.len() > 6 {
+            disk.read = s.per_second("disk $id read", n[2] * 512)
+            disk.written = s.per_second("disk $id written", n[6] * 512)
+        }
+        host.disks.push(move disk)
+    }
+    for id in list("/sys/class/net") {
+        let dir = "/sys/class/net/$id"
+        let driver = field(read("$dir/device/uevent"), "DRIVER", "=")
+        if driver.is_empty() { continue }
+        let net = Net { name: s.pci_label("$dir/device", driver), mbps: known(read_num("$dir/speed")), id: id.clone() }
+        if read_num("$dir/statistics/rx_bytes") is .Some(n) { net.down = s.per_second("net $id down", n) }
+        if read_num("$dir/statistics/tx_bytes") is .Some(n) { net.up = s.per_second("net $id up", n) }
+        host.nets.push(move net)
+    }
+}
+
+/// Total and used bytes of the file system at `path`, and those left for ordinary users.
+fn space_linux(path: str) -> Option<(u64, u64, u64)> needs { WinSys } {
+    if !(std.os.target() is .Linux) { return .None }
+    let name: Vec<u8> = std.bytes.of_str(path)
+    name.push(0)
+    let b = Vec.filled<u8>(256, 0) // struct statvfs is 112 bytes
+    if WinSys.statvfs(name, mut b) != 0 { return .None }
+    let unit = le(b, 8, 8)
+    .Some((le(b, 16, 8) * unit, sat_sub(le(b, 16, 8), le(b, 24, 8)) * unit, le(b, 32, 8) * unit))
+}
+
+/// Every partition, with its space if it is mounted.
+fn read_volumes(mut host: Host) needs { WinSys, std.sys.Fs } {
+    let mounts: Map<str, (str, str)> = Map.new() // device -> place and type
+    for line in read("/proc/mounts").lines() {
+        let c = line.split(" ")
+        if c.len() < 3 || !c[0].starts_with("/dev/") { continue }
+        // `/dev/mapper/home` is a link to `../dm-0`.
+        let path = (std.sys.Fs.read_link(c[0]) ?? c[0].clone()).split("/")
+        let device = path[path.len() - 1].clone()
+        // The same one may be mounted again elsewhere.
+        if !mounts.contains(device) { mounts.insert(device, (c[1].replace("\\040", " "), c[2].clone())) }
+    }
+    for line in read("/proc/swaps").lines() {
+        if line.starts_with("/dev/") {
+            let path = line.split(" ")[0].split("\t")[0].split("/")
+            mounts.insert(path[path.len() - 1].clone(), ("swap", "swap"))
+        }
+    }
+    let found: Vec<(str, str)> = [] // name and directory
+    for d in host.disks {
+        let dir = "/sys/block/${d.id}"
+        let parts: Vec<(str, str)> = []
+        for p in list(dir) { if p.starts_with(d.id) && (read_num("$dir/$p/partition") is .Some(_)) { parts.push((p.clone(), "$dir/$p")) } }
+        if parts.is_empty() { parts.push((d.id.clone(), dir)) }
+        // `sda10` after `sda9`.
+        parts.sort_by_key { p => (p.0.len(), p.0.clone()) }
+        found.append_move(move parts)
+    }
+    for id in list("/sys/block") { if id.starts_with("dm-") || id.starts_with("md") { found.push((id.clone(), "/sys/block/$id")) } }
+    for f in found {
+        let at = mounts.lookup(f.0) ?? ("", "")
+        let label = field(read("${f.1}/uevent"), "PARTNAME", "=")
+        if label.is_empty() { label = read("${f.1}/dm/name") }
+        let v = Volume {
+            id: f.0.clone(), fs: at.1.clone(), bytes: (read_num("${f.1}/size") ?? 0) * 512,
+            place: if !at.0.is_empty() { at.0.clone() } else if label.is_empty() { "" } else { "($label)" },
+        }
+        if at.0.starts_with("/") {
+            // squashfs rounds what it uses up, past its size.
+            if space_linux(at.0) is .Some(s) { v.used = .Some(std.num.min(s.1, v.bytes)); v.free = .Some(s.2) }
+        }
+        host.volumes.push(move v)
+    }
+}
+
+/// The number at `path` in JSON text, such as `["temperature", "current"]`.
+fn json_num(text: str, path: Vec<str>) -> Option<u64> {
+    try { .Some(json_at(std.json.Cursor.new(text), path, 0)?) } catch { std.json.Bad { .. } => .None }
+}
+
+fn json_at(c: std.json.Cursor, path: Vec<str>, i: u64) -> u64 fails { std.json.Bad } {
+    if i == path.len() { c.as_u64()? } else { json_at(c.field(path[i])?, path, i + 1)? }
+}
+
+/// Reads `smartctl --json`.
+pub fn parse_smart(text: str) -> Smart {
+    let out = Smart {
+        passed: try { .Some(std.json.Cursor.new(text).field("smart_status")?.field("passed")?.as_bool()?) } catch { std.json.Bad { .. } => .None },
+        hours: json_num(text, ["power_on_time", "hours"]), starts: json_num(text, ["power_cycle_count"]),
+        temp_c: json_num(text, ["temperature", "current"]),
+    }
+    let nvme = "nvme_smart_health_information_log"
+    out.wear = json_num(text, [nvme.clone(), "percentage_used"])
+    out.errors = json_num(text, [nvme.clone(), "media_errors"])
+    // Units of 1000 sectors of 512 bytes, whatever the disk's own are.
+    if json_num(text, [nvme.clone(), "data_units_written"]) is .Some(n) { out.written = .Some(n * 512000) }
+    let sector = json_num(text, ["logical_block_size"]) ?? 512
+    try {
+        let table = std.json.Cursor.new(text).field("ata_smart_attributes")?.field("table")?
+        while table.next_elem()? is .Some(row) {
+            let raw = row.field("raw")?.field("value")?.as_u64()?
+            match row.field("id")?.as_u64()? {
+                5 | 197 | 198 => out.errors = .Some((out.errors ?? 0) + raw),
+                // Other makers count this in units of their own, under other names.
+                241 => if row.field("name")?.as_str()? == "Total_LBAs_Written" { out.written = .Some(raw * sector) },
+                _ => {},
+            }
+        }
+    } catch { std.json.Bad { .. } => {} } // NVMe has no such table
+    if out.passed is .None {
+        try { out.note = std.json.Cursor.new(text).field("smartctl")?.field("messages")?.index(0)?.field("string")?.as_str()? }
+        catch { std.json.Bad { .. } => out.note = "smartctl gave no answer" }
+        if out.note.contains("Permission denied") { out.note = "needs root" }
+    }
+    out
+}
+
+fn smartctl(device: str) -> Smart needs { std.sys.Process } {
+    for program in ["smartctl", if std.os.target() is .Windows { "C:\\Program Files\\smartmontools\\bin\\smartctl.exe" } else { "/usr/sbin/smartctl" }] {
+        let cmd = std.sys.command(program)
+        // Without waking a disk that sleeps.
+        cmd.args = ["--json", "-i", "-H", "-A", "-n", "standby", device.clone()]
+        cmd.timeout_ns = 5000000000
+        // Its status is a set of warnings, not a failure.
+        let text = try { std.sys.Process.run_status(cmd)?.stdout } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .NotFound | .Denied { continue }
+                return Smart { note: "smartctl did not answer" }
+            },
+        }
+        return parse_smart(text)
+    }
+    Smart { note: "install smartmontools" }
+}
+
+/// Health changes slowly and asking takes a process per disk: every five minutes will do.
+fn Sampler.read_smart(mut s: Sampler, mut host: Host) needs { std.sys.Process } {
+    let due = s.smart_ns == 0 || sat_sub(s.now_ns, s.smart_ns) > 300000000000
+    if due { s.smart_ns = std.num.max(s.now_ns, 1) }
+    for d in mut host.disks {
+        if d.kind == "virtual" { continue }
+        if due || !s.smart.contains(d.id) {
+            let new = smartctl(if std.os.target() is .Windows { "/dev/pd${d.id}" } else { "/dev/${d.id}" })
+            // A sleeping disk keeps what it said when awake.
+            if (new.passed is .Some(_)) || !s.smart.contains(d.id) { s.smart.insert(d.id.clone(), new) }
+        }
+        d.smart = s.smart.lookup(d.id) ?? Smart {}
+        d.temp_c = or(d.temp_c, d.smart.temp_c)
+    }
+}
+
+/// Thousandths with two decimals: 12096 is `12.09`.
+fn hundredths_of(n: u64) -> str { "${n / 1000}.${n % 1000 / 100}${n % 100 / 10}" }
+
+/// Every temperature, fan, voltage, current and power the kernel knows.
+fn read_sensors(mut s: Sampler, mut host: Host) needs { std.sys.Fs } {
+    for h in list("/sys/class/hwmon") {
+        let dir = "/sys/class/hwmon/$h"
+        let chip = read("$dir/name")
+        for file in list(dir) {
+            let input = file.ends_with("_input")
+            if !input && !(file.starts_with("power") && file.ends_with("_average")) { continue }
+            let .Some(n) = read_num("$dir/$file") else { continue }
+            let which = file.split("_")[0].clone() // `temp1`
+            let key = "$dir/$which"
+            let label = s.names.lookup(key) ?? ""
+            if label.is_empty() {
+                label = read("${key}_label")
+                label = "$chip ${if label.is_empty() { which.clone() } else { label }}"
+                s.names.insert(key, label.clone())
+            }
+            if which.starts_with("temp") { host.zones.push((label, n / 1000)) }
+            else if which.starts_with("fan") { host.meters.push((label, "$n rpm")) }
+            else if which.starts_with("in") { host.meters.push((label, "${hundredths_of(n)} V")) }
+            else if which.starts_with("curr") { host.meters.push((label, "${hundredths_of(n)} A")) }
+            else if which.starts_with("power") { host.meters.push((label, "${tenths_of(n / 1000)} W")) }
+        }
+    }
+    // The same sensors again on most computers; the only ones on some.
+    if host.zones.is_empty() {
+        for z in list("/sys/class/thermal") {
+            if read_num("/sys/class/thermal/$z/temp") is .Some(n) { host.zones.push((read("/sys/class/thermal/$z/type"), n / 1000)) }
+        }
+    }
+    for b in list("/sys/class/power_supply") {
+        let dir = "/sys/class/power_supply/$b"
+        if read("$dir/type") != "Battery" { continue }
+        if read_num("$dir/capacity") is .Some(n) { host.meters.push(("$b charge", "$n%, ${read("$dir/status")}")) }
+        // Some batteries count energy, others charge.
+        let full = or(read_num("$dir/energy_full"), read_num("$dir/charge_full")) ?? 0
+        let new = or(read_num("$dir/energy_full_design"), read_num("$dir/charge_full_design")) ?? 0
+        if full > 0 && new > 0 { host.meters.push(("$b capacity left", "${full * 100 / new}% of new")) }
+        if (read_num("$dir/cycle_count") ?? 0) > 0 { host.meters.push(("$b cycles", read("$dir/cycle_count"))) }
+        if read_num("$dir/power_now") is .Some(n) { host.meters.push(("$b power", "${tenths_of(n / 1000)} W")) }
+        if read_num("$dir/voltage_now") is .Some(n) { host.meters.push(("$b voltage", "${hundredths_of(n / 1000)} V")) }
+    }
+}
+
+fn read_host(mut s: Sampler, mut snap: Snapshot) needs { WinSys, std.sys.Fs, std.sys.Process } {
+    let info = read("/proc/cpuinfo")
     let mhz: u64 = 0
     for line in info.lines() {
         if line.starts_with("cpu MHz") {
@@ -243,21 +581,17 @@ fn read_host(mut s: Sampler, mut snap: Snapshot) needs { std.sys.Fs } {
     }
 
     let util: Option<u64> = .None
-    let cores: Set<str> = Set.new()
-    let sockets: Set<str> = Set.new()
+    let loads: Vec<Option<u64>> = []
     for line in read("/proc/stat").lines() {
         if !line.starts_with("cpu") { break }
         let pair = std.text.split_once(line, " ") catch { NotFound => continue }
         let load = s.cpu_line(pair.before, pair.after)
         if pair.before == "cpu" { util = load.0; s.ticks = load.1; continue }
-        host.load.push(load.0)
-        let topo = "/sys/devices/system/cpu/${pair.before}/topology"
-        let _ = cores.insert(read("$topo/thread_siblings_list"))
-        let _ = sockets.insert(read("$topo/physical_package_id"))
+        loads.push(load.0)
     }
-    host.threads = host.load.len()
-    host.cores = cores.len()
-    host.sockets = sockets.len()
+    if s.fixed.os.is_empty() || s.fixed.threads != loads.len() { s.fixed = fixed_host(info, loads.len()) }
+    let host = s.fixed.clone()
+    host.load = loads
 
     let mem = read("/proc/meminfo")
     host.ram_total = mem_field(mem, "MemTotal")
@@ -267,10 +601,9 @@ fn read_host(mut s: Sampler, mut snap: Snapshot) needs { std.sys.Fs } {
 
     let temp: Option<u64> = .None
     for h in list("/sys/class/hwmon") {
-        let chip = read("/sys/class/hwmon/$h/name")
-        let .Some(now) = scaled(read_num("/sys/class/hwmon/$h/temp1_input"), 1000) else { continue }
-        if chip is "coretemp" | "k10temp" | "zenpower" | "cpu_thermal" { temp = or(temp, .Some(now)) }
-        host.zones.push((chip, now))
+        if read("/sys/class/hwmon/$h/name") is "coretemp" | "k10temp" | "zenpower" | "cpu_thermal" {
+            temp = or(temp, scaled(read_num("/sys/class/hwmon/$h/temp1_input"), 1000))
+        }
     }
 
     // RAPL: one `package-N` domain per socket; the counter is root-only on current kernels.
@@ -287,8 +620,10 @@ fn read_host(mut s: Sampler, mut snap: Snapshot) needs { std.sys.Fs } {
         }
     }
 
-    // Root only.
-    host.modules = parse_smbios(std.sys.Fs.read("/sys/firmware/dmi/tables/DMI") ?? []).modules
+    read_sensors(mut s, mut host)
+    read_io(mut s, mut host)
+    read_volumes(mut host)
+    s.read_smart(mut host)
 
     snap.devices.push(Device {
         kind: "CPU", id: "cpu", name: host.cpu.clone(), util, temp_c: temp, watts: scaled(watts, 1000),
@@ -307,6 +642,7 @@ pub struct Firmware {
     pub cores: u64 = 0,
     pub threads: u64 = 0,
     pub modules: Vec<Module> = [],
+    pub details: Vec<(str, str)> = [],
 }
 
 /// A little-endian number of `size` bytes; 0 past the end.
@@ -324,6 +660,8 @@ fn smbios_text(s: [u8], texts: Vec<str>, at: u64) -> str { texts.get(le(s, at, 1
 pub fn parse_smbios(b: [u8]) -> Firmware {
     let out = Firmware {}
     let at: u64 = 0
+    let slots: u64 = 0
+    let caches: [u64; 3] = [0; 3] // L1, L2, L3
     while at + 4 <= b.len() {
         let size = b[at + 1].to_u64()
         if size < 4 || at + size > b.len() { break }
@@ -339,15 +677,33 @@ pub fn parse_smbios(b: [u8]) -> Firmware {
         }
         at = std.num.max(end + 1, at + size + 2)
         match s[0] {
+            0 => note(mut out.details, "BIOS", "${smbios_text(s, texts, 4)} ${smbios_text(s, texts, 5)} ${smbios_text(s, texts, 8)}".trim()),
+            1 => note(mut out.details, "Computer", "${smbios_text(s, texts, 4)} ${smbios_text(s, texts, 5)}".trim()),
             2 => if out.board.is_empty() { out.board = "${smbios_text(s, texts, 4)} ${smbios_text(s, texts, 5)}".trim().clone() },
             4 => if (le(s, 0x18, 1) & 0x40) != 0 { // the socket is populated
                 out.cpu = smbios_text(s, texts, 0x10)
+                note(mut out.details, "CPU socket", smbios_text(s, texts, 4))
+                if le(s, 0x14, 2) > 0 { note(mut out.details, "CPU top clock", "${le(s, 0x14, 2)}MHz") }
                 out.sockets += 1
                 // 255 means the number is in the wider field.
                 out.cores += if le(s, 0x23, 1) == 255 { le(s, 0x2a, 2) } else { le(s, 0x23, 1) }
                 out.threads += if le(s, 0x25, 1) == 255 { le(s, 0x2e, 2) } else { le(s, 0x25, 1) }
             },
+            7 => {
+                let level = le(s, 5, 2) & 7
+                // In KiB, or 64 KiB with the top bit; caches of 2 GiB and up only fit the later field.
+                let small = le(s, 9, 2)
+                let size = if small == 0xffff { let n = le(s, 0x13, 4); (n & 0x7fffffff) * (if (n >> 31) != 0 { 64 } else { 1 }) }
+                    else { (small & 0x7fff) * (if (small >> 15) != 0 { 64 } else { 1 }) }
+                if level < 3 { caches[level] += size * 1024 }
+            },
+            16 => if le(s, 5, 1) == 3 { // system memory
+                let most = le(s, 7, 4) // KiB
+                let bytes = if most == 0x80000000 { le(s, 15, 8) } else { most * 1024 }
+                if bytes > 0 { note(mut out.details, "RAM the board takes", "${gib(bytes)} GiB") }
+            },
             17 => {
+                slots += 1
                 let n = le(s, 0x0c, 2)
                 let bytes = if n == 0x7fff { le(s, 0x1c, 4) * 1048576 }
                     else if n == 0xffff { 0 } // unknown
@@ -370,6 +726,8 @@ pub fn parse_smbios(b: [u8]) -> Firmware {
             _ => {},
         }
     }
+    for i in 0..3 { note(mut out.details, "L${i + 1} cache", size_text(caches[i])) }
+    if slots > 0 { note(mut out.details, "RAM slots", "${out.modules.len()} of $slots in use") }
     out
 }
 
@@ -392,6 +750,7 @@ fn Sampler.pci_label(mut s: Sampler, dir: str, driver: str) -> str needs { std.s
     if s.names.lookup(dir) is .Some(known) { return known }
     let vendor = read("$dir/vendor").replace("0x", "")
     let device = read("$dir/device").replace("0x", "")
+    if vendor.is_empty() { return driver.clone() } // not on the PCI bus
     let name = "$driver $vendor:$device"
     for path in ["/usr/share/hwdata/pci.ids", "/usr/share/misc/pci.ids"] {
         if pci_name(read(path), vendor, device) is .Some(found) { name = found; break }
@@ -524,17 +883,18 @@ fn read_task(mut s: Sampler, pid: u64, users: Map<str, str>, threads: u64) -> Op
         .Some(d) if s.ticks > 0 => Option.Some(d * threads * 100 / s.ticks),
         _ => Option<u64>.None,
     }
+    let name = std.text.split_once(stat.before, "(") catch { NotFound => return .None }
     let status = read("/proc/$pid/status")
     let uid = field(status, "Uid", ":").split("\t")[0].clone()
     .Some(Task {
-        pid, cpu, user: users.lookup(uid) ?? uid, name: read("/proc/$pid/comm"),
+        pid, cpu, born: number(f[19]) ?? 0, user: users.lookup(uid) ?? uid, name: name.after,
         ram: bytes_of(field(status, "VmRSS", ":")) ?? 0,
     })
 }
 
-/// Lists every process. Its open DRM/accel descriptors say which devices it uses, and give
-/// device utilization where the driver exposes none.
-fn read_tasks(mut s: Sampler, mut snap: Snapshot) needs { std.sys.Fs } {
+/// Lists every process. With `drm`, its open DRM/accel descriptors say which devices it uses, and
+/// give device utilization where the driver exposes none.
+fn read_tasks(mut s: Sampler, mut snap: Snapshot, drm: bool) needs { std.sys.Fs } {
     let load: Map<str, u64> = Map.new() // "dev engine" -> hundredths of a percent
     let seen: Set<str> = Set.new()
     let denied = false
@@ -546,6 +906,7 @@ fn read_tasks(mut s: Sampler, mut snap: Snapshot) needs { std.sys.Fs } {
     for entry in list("/proc") {
         let .Some(pid) = number(entry) else { continue }
         let .Some(task) = read_task(mut s, pid, users, snap.host.threads) else { continue }
+        if !drm { snap.tasks.push(task); continue }
         let fds = std.sys.Fs.list("/proc/$pid/fd") catch {
             std.sys.IoError { kind, .. } => {
                 if kind is .Denied | .NotPermitted { denied = true }
@@ -690,12 +1051,13 @@ pub fn watch(pause: std.time.Duration, early: bool, emit: |move Snapshot| -> boo
     }
 }
 
-fn Sampler.sample_linux(mut s: Sampler) -> Snapshot needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+fn Sampler.sample_linux(mut s: Sampler) -> Snapshot needs { WinSys, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     s.tick()
     let snap = Snapshot {}
     read_host(mut s, mut snap)
     read_nvidia(mut snap)
     let have_nvidia = snap.devices.len() > 1
+    let drm = false
     for card in list("/sys/class/drm") {
         // Skip connectors (card0-DP-1), and display-only chips, which have no render node.
         if !card.starts_with("card") || card.contains("-") { continue }
@@ -704,9 +1066,75 @@ fn Sampler.sample_linux(mut s: Sampler) -> Snapshot needs { std.sys.Fs, std.sys.
         let driver = field(read("/sys/class/drm/$card/device/uevent"), "DRIVER", "=")
         if !render || (have_nvidia && driver == "nvidia") { continue }
         snap.devices.push(read_gpu(mut s, card, driver))
+        drm = true
     }
-    for accel in list("/sys/class/accel") { snap.devices.push(read_npu(mut s, accel)) }
-    read_tasks(mut s, mut snap)
+    for accel in list("/sys/class/accel") { snap.devices.push(read_npu(mut s, accel)); drm = true }
+    // Descriptors are most of the work, and lead nowhere without such a device.
+    read_tasks(mut s, mut snap, drm)
     if have_nvidia { read_nvidia_tasks(mut snap) }
     snap
+}
+
+/// `3d 4h`, `4h 5m`, `5m 6s`.
+pub fn age_text(secs: u64) -> str {
+    if secs >= 86400 { "${secs / 86400}d ${secs % 86400 / 3600}h" }
+    else if secs >= 3600 { "${secs / 3600}h ${secs % 3600 / 60}m" }
+    else { "${secs / 60}m ${secs % 60}s" }
+}
+
+fn moved_text(read: u64, written: u64) -> str {
+    "${if read == 0 { "nothing" } else { size_text(read) }} read, ${if written == 0 { "nothing" } else { size_text(written) }} written"
+}
+
+/// More about one process, as label and value; empty once it has ended.
+fn task_facts(mut w: Win, t: Task) -> Vec<(str, str)> needs { WinSys, std.sys.Fs } {
+    if std.os.target() is .Windows { return w.task_facts(t) }
+    let out: Vec<(str, str)> = []
+    let dir = "/proc/${t.pid}"
+    if born_linux(t.pid) != .Some(t.born) { return out }
+    let status = read("$dir/status")
+    let parent = field(status, "PPid", ":")
+    note(mut out, "State", field(status, "State", ":"))
+    note(mut out, "Parent", "$parent ${read("/proc/$parent/comm")}".trim())
+    // The kernel counts process times in hundredths of a second on every x86 and Arm Linux.
+    let uptime = number(read("/proc/uptime").split(".")[0]) ?? 0
+    note(mut out, "Running for", age_text(sat_sub(uptime, t.born / 100)))
+    note(mut out, "Threads", field(status, "Threads", ":"))
+    note(mut out, "Most RAM used", size_text(bytes_of(field(status, "VmHWM", ":")) ?? 0))
+    note(mut out, "In swap", size_text(bytes_of(field(status, "VmSwap", ":")) ?? 0))
+    // The rest is only for its owner and root.
+    let io = read("$dir/io")
+    if !io.is_empty() {
+        note(mut out, "Disk", moved_text(number(field(io, "read_bytes", ":")) ?? 0, number(field(io, "write_bytes", ":")) ?? 0))
+    }
+    let files = list("$dir/fd").len()
+    if files > 0 { note(mut out, "Open files", "$files") }
+    note(mut out, "Program", std.sys.Fs.read_link("$dir/exe") ?? "")
+    note(mut out, "Folder", std.sys.Fs.read_link("$dir/cwd") ?? "")
+    note(mut out, "Command", read("$dir/cmdline").replace("\0", " ").trim())
+    out
+}
+
+fn born_linux(pid: u64) -> Option<u64> needs { std.sys.Fs } {
+    let stat = std.text.rsplit_once(read("/proc/$pid/stat"), ") ") catch { NotFound => return .None }
+    let f = stat.after.split(" ")
+    if f.len() < 20 { .None } else { number(f[19]) }
+}
+
+/// Asks a process to end, or with `force` ends it; Windows only knows the second. Says how it went.
+fn end_task(mut w: Win, t: Task, force: bool) -> str needs { WinSys, std.sys.Fs, std.sys.Process } {
+    let who = "${t.pid} ${t.name}"
+    if t.pid <= 1 { return "$who runs the system and stays" }
+    // Its pid may belong to another process by now.
+    let born = if std.os.target() is .Windows { w.born(t.pid) } else { born_linux(t.pid) }
+    if born is .Some(b) { if b != t.born { return "$who had already ended" } }
+    else if !(std.os.target() is .Windows) { return "$who had already ended" }
+    else { return "$who has ended or is not yours to end" }
+    try { std.sys.Process.kill(t.pid, if force { 9 } else { 15 })?; if force { "ended $who" } else { "asked $who to end" } } catch {
+        std.os.Errno { code } => match code {
+            1 | 13 => "$who is not yours to end",
+            3 => "$who had already ended",
+            _ => "could not end $who (error $code)",
+        },
+    }
 }

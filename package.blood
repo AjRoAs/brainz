@@ -1,10 +1,10 @@
 /// One view of CPU, GPU and NPU usage on Linux and Windows.
 Package {
     name: "brainz"
-    version: "0.7.2"
+    version: "0.8.0"
     entry: "brainz.main"
     // The terminal is driven through C calls, and so are the Windows sensors.
-    ffi: Ffi { symbols: ["LoadLibraryExA", "GetProcAddress", "GetProcessHeap", "HeapAlloc", "HeapFree", "memcpy", "@indirect"] }
+    ffi: Ffi { symbols: ["LoadLibraryExA", "GetProcAddress", "GetProcessHeap", "HeapAlloc", "HeapFree", "memcpy", "statvfs", "@indirect"] }
     deps: [
         Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true },
         Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true },

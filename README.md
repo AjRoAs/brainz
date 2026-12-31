@@ -30,19 +30,26 @@ brainz -p 42 -p 43      # by PID
 brainz -t 0 -s mem      # every task, by RAM
 ```
 
-Tabs, with `1` to `5`, Tab, or the left and right arrows:
+Tabs, with `1` to `8`, Tab, or the left and right arrows:
 
 | Tab | Contents |
 |---|---|
 | Overview | RAM, cores, devices and tasks |
 | Compute | compute units, shaders, tensor cores, f32 TFLOPS and formats (f32, f16, f64); ↑ and ↓ choose a device to see its driver, PCIe link, memory bus and bandwidth, caches... |
 | Memory | per device: dedicated or shared, used, total, free and clock; RAM modules and their speed |
-| Power | temperature and watts per device, the processor's power meters and the system's sensors |
+| Power | temperature and watts per device, the processor's power meters and every sensor the system publishes: temperatures, fans, voltages and batteries |
 | Tasks | tasks only |
+| Graphs | load, memory, temperature, power and clock of each device, and network and disk traffic, over time with their average and peak; one column per reading, ↑ and ↓ if they do not all fit |
+| System | caches, instruction sets, BIOS and RAM slots; network adapters with their speed and traffic |
+| Disks | type, temperature and traffic; health (SMART): hours on, wear, data written and errors; partitions with their free space |
 
 Keys: `c`, `m` and `g` sort by CPU, RAM and GPU memory; the up and down arrows, PgUp, PgDn, Home,
-End and the mouse wheel scroll the tasks; `q` or Ctrl-C quits. Bars turn yellow from 60% and red
+End and the mouse wheel choose a task; `q` or Ctrl-C quits. Bars turn yellow from 60% and red
 from 85%.
+
+Enter shows the chosen task's details: parent, running time, threads, peak RAM, disk use, program and
+command line. `k` ends it after asking: `y` asks it to end (SIGTERM) and `f` forces it (SIGKILL).
+Windows has no polite way, so there both force it.
 
 If the output is not a terminal (`brainz | head`), it prints one reading and exits; with `-l`, one
 after another.
@@ -54,6 +61,8 @@ In the tasks' CPU column, 100% is one whole core.
 | Linux | Source |
 |---|---|
 | CPU, RAM and tasks | `/proc`, hwmon, RAPL (power needs root) |
+| Caches, disks and network | `/sys`; BIOS and RAM slots, the SMBIOS table (slots need root) |
+| Partitions and sensors | `/sys`, `/proc/mounts` and `statvfs`; hwmon, thermal zones and batteries |
 | NVIDIA GPU | `nvidia-smi`, which the driver installs |
 | AMD GPU | `amdgpu`'s sysfs; ROCm is not needed |
 | Intel GPU | sysfs and `fdinfo` of `i915`/`xe` |
@@ -63,7 +72,9 @@ In the tasks' CPU column, 100% is one whole core.
 | Windows | Source |
 |---|---|
 | CPU, RAM and tasks | `ntdll` and `kernel32`; each task's user, `wtsapi32` |
-| Board and RAM modules | the firmware's SMBIOS table |
+| Board, BIOS, caches and RAM modules | the firmware's SMBIOS table |
+| Disks and network | the disk driver and the "PhysicalDisk" and "Network Interface" counters |
+| Partitions and battery | `kernel32` |
 | GPU and NPU | Direct3D (`gdi32`) and Task Manager's counters (`pdh`) |
 | Driver and PCIe link | device manager (`cfgmgr32`) |
 | System watts and temperature | the "Energy Meter" and "Thermal Zone" counters, if the machine has them |
@@ -72,6 +83,11 @@ In the tasks' CPU column, 100% is one whole core.
 
 On Windows the view appears at once and fills in within a few seconds: Windows takes over a second
 to open its counters, and OpenCL loads the drivers of every GPU.
+
+Disk health needs [smartmontools](https://www.smartmontools.org) installed, and root on Linux or an
+administrator terminal on Windows. It is read every 5 minutes, without waking disks that sleep. On
+Windows, disk temperature comes from it too, and there are no fans or voltages: Windows does not
+give them without a dedicated driver.
 
 How to read the figures:
 
